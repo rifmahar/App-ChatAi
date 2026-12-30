@@ -1,8 +1,13 @@
 /**
  * useWorkspaceFiles — mengelola berkas proyek di sandbox, lampiran konteks,
  * pratinjau diff, serta operasi buat/ubah/hapus/revert file.
+ *
+ * Catatan penting:
+ * - Semua mutasi file melewati `commitFiles` yang memperbarui `filesRef` dan
+ *   state React secara sinkron. Ini mencegah bug "stale closure" saat beberapa
+ *   patch diterapkan berurutan ke file yang sama (mis. tombol Terapkan Semua).
  */
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type {
   ChatMessage,
   OpenRouterConfig,
@@ -31,9 +36,20 @@ export function useWorkspaceFiles({
   onCloseMobileSidebar,
 }: UseWorkspaceFilesOptions) {
   const [files, setFiles] = useState<WorkspaceFile[]>(INITIAL_STARTER_FILES);
+  const filesRef = useRef<WorkspaceFile[]>(INITIAL_STARTER_FILES);
   const [activeFilePath, setActiveFilePath] = useState<string | null>('src/app.ts');
   const [attachedPaths, setAttachedPaths] = useState<string[]>(['src/app.ts']);
   const [previewEdit, setPreviewEdit] = useState<ProposedFileEdit | null>(null);
+
+  /**
+   * Simpan state file + ref secara sinkron. Aman dipanggil berkali-kali dalam
+   * satu tick (mis. loop Terapkan Semua) karena pembacaan berikutnya selalu
+   * memakai `filesRef.current` yang sudah terbarui.
+   */
+  const commitFiles = (next: WorkspaceFile[]): void => {
+    filesRef.current = next;
+    setFiles(next);
+  };
 
   const changes = useMemo(() => getFileChanges(files), [files]);
   const activeFile = useMemo(
@@ -71,7 +87,7 @@ export function useWorkspaceFiles({
     messages: ChatMessage[],
     chatInput: string
   ): void => {
-    const activeFiles = files.filter((f) => !f.deleted);
+    const activeFiles = filesRef.current.filter((f) => !f.deleted);
     const smartFiles = activeFiles.filter((f) => !isHeavyOrBoilerplateFile(f.path, f.content));
     const chosen = smartFiles.length > 0 ? smartFiles : activeFiles;
     const chosenPaths = chosen.map((f) => f.path);
@@ -79,7 +95,7 @@ export function useWorkspaceFiles({
 
     setAttachedPaths(chosenPaths);
 
-    const nextUsage = computeContextUsage(config, messages, chatInput, files, chosenPaths);
+    const nextUsage = computeContextUsage(config, messages, chatInput, filesRef.current, chosenPaths);
     if (nextUsage.totalTokens > 90_000) {
       pushToast({
         type: 'info',
@@ -103,7 +119,7 @@ export function useWorkspaceFiles({
     onEnableSandboxConfig: () => void
   ): void => {
     const activeTarget =
-      activeFilePath && files.some((f) => f.path === activeFilePath && !f.deleted)
+      activeFilePath && filesRef.current.some((f) => f.path === activeFilePath && !f.deleted)
         ? [activeFilePath]
         : [];
     setAttachedPaths(activeTarget);
@@ -123,74 +139,96 @@ export function useWorkspaceFiles({
   };
 
   const handleCreateFile = (path: string): void => {
-    if (files.some((f) => f.path === path && !f.deleted)) {
+    const current = filesRef.current;
+    const existingIdx = current.findIndex((f) => f.path === path);
+
+    if (existingIdx !== -1 && !current[existingIdx].deleted) {
       setActiveFilePath(path);
       onOpenEditorTab('editor');
       return;
     }
-    setFiles((prev) => {
-      const existingIdx = prev.findIndex((f) => f.path === path);
-      if (existingIdx !== -1) {
-        const next = [...prev];
-        next[existingIdx] = { ...next[existingIdx], content: '', deleted: false };
-        return next;
-      }
-      return [...prev, { path, content: '', baseContent: null }];
-    });
+
+    if (existingIdx !== -1) {
+      const next = [...current];
+      next[existingIdx] = { ...next[existingIdx], content: '', deleted: false };
+      commitFiles(next);
+    } else {
+      commitFiles([...current, { path, content: '', baseContent: null }]);
+    }
+
     setActiveFilePath(path);
     setAttachedPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
     onOpenEditorTab('editor');
   };
 
   const handleUpdateFileContent = (path: string, content: string): void => {
-    setFiles((prev) => prev.map((f) => (f.path === path ? { ...f, content } : f)));
+    commitFiles(filesRef.current.map((f) => (f.path === path ? { ...f, content } : f)));
   };
 
   const handleDeleteFile = (path: string): void => {
-    setFiles((prev) => {
-      const target = prev.find((f) => f.path === path);
-      if (!target) return prev;
-      if (target.baseContent === null) {
-        return prev.filter((f) => f.path !== path);
-      }
-      return prev.map((f) => (f.path === path ? { ...f, deleted: true } : f));
-    });
+    const current = filesRef.current;
+    const target = current.find((f) => f.path === path);
+    if (!target) return;
+
+    const next =
+      target.baseContent === null
+        ? current.filter((f) => f.path !== path)
+        : current.map((f) => (f.path === path ? { ...f, deleted: true } : f));
+
+    commitFiles(next);
     setAttachedPaths((prev) => prev.filter((p) => p !== path));
-    if (activeFilePath === path) {
-      setActiveFilePath(null);
-    }
+    setActiveFilePath((prev) => (prev === path ? null : prev));
   };
 
   const handleRevertFile = (path: string): void => {
-    setFiles((prev) => {
-      const target = prev.find((f) => f.path === path);
-      if (!target) return prev;
-      if (target.baseContent === null) {
-        return prev.filter((f) => f.path !== path);
-      }
-      return prev.map((f) =>
-        f.path === path ? { ...f, content: f.baseContent ?? '', deleted: false } : f
+    const current = filesRef.current;
+    const target = current.find((f) => f.path === path);
+    if (!target) return;
+
+    if (target.baseContent === null) {
+      commitFiles(current.filter((f) => f.path !== path));
+      setAttachedPaths((prev) => prev.filter((p) => p !== path));
+      setActiveFilePath((prev) => (prev === path ? null : prev));
+    } else {
+      commitFiles(
+        current.map((f) =>
+          f.path === path ? { ...f, content: f.baseContent ?? '', deleted: false } : f
+        )
       );
-    });
+    }
+
     pushToast({ type: 'info', title: `Perubahan pada ${path} dibatalkan` });
   };
 
   const applyEditToWorkspace = (
     edit: ProposedFileEdit
   ): { ok: boolean; error?: string; appliedPatches?: number; failedPatches?: number } => {
+    const current = filesRef.current;
+
     if (edit.action === 'delete') {
-      handleDeleteFile(edit.path);
+      const target = current.find((f) => f.path === edit.path);
+      if (target) {
+        const next =
+          target.baseContent === null
+            ? current.filter((f) => f.path !== edit.path)
+            : current.map((f) => (f.path === edit.path ? { ...f, deleted: true } : f));
+        commitFiles(next);
+      }
+      setAttachedPaths((prev) => prev.filter((p) => p !== edit.path));
+      setActiveFilePath((prev) => (prev === edit.path ? null : prev));
       return { ok: true };
     }
+
     if (edit.action === 'patch') {
-      const target = files.find((f) => f.path === edit.path && !f.deleted);
-      if (!target) {
+      const idx = current.findIndex((f) => f.path === edit.path && !f.deleted);
+      if (idx === -1) {
         return {
           ok: false,
           error: `File ${edit.path} tidak ditemukan di workspace untuk ditambal.`,
         };
       }
-      const patchRes = applyPatchBlocksToContent(target.content, edit.patches || []);
+
+      const patchRes = applyPatchBlocksToContent(current[idx].content, edit.patches || []);
       if (patchRes.appliedCount === 0) {
         return {
           ok: false,
@@ -201,11 +239,10 @@ export function useWorkspaceFiles({
           failedPatches: patchRes.failedCount,
         };
       }
-      setFiles((prev) =>
-        prev.map((f) =>
-          f.path === edit.path ? { ...f, content: patchRes.content, deleted: false } : f
-        )
-      );
+
+      const next = [...current];
+      next[idx] = { ...next[idx], content: patchRes.content, deleted: false };
+      commitFiles(next);
       setActiveFilePath(edit.path);
       return {
         ok: true,
@@ -214,15 +251,16 @@ export function useWorkspaceFiles({
         error: patchRes.firstError,
       };
     }
-    setFiles((prev) => {
-      const idx = prev.findIndex((f) => f.path === edit.path);
-      if (idx === -1) {
-        return [...prev, { path: edit.path, content: edit.content, baseContent: null }];
-      }
-      const next = [...prev];
+
+    // upsert
+    const idx = current.findIndex((f) => f.path === edit.path);
+    const next = [...current];
+    if (idx === -1) {
+      next.push({ path: edit.path, content: edit.content, baseContent: null });
+    } else {
       next[idx] = { ...next[idx], content: edit.content, deleted: false };
-      return next;
-    });
+    }
+    commitFiles(next);
     setActiveFilePath(edit.path);
     return { ok: true };
   };
@@ -231,15 +269,15 @@ export function useWorkspaceFiles({
     pulledFiles: WorkspaceFile[],
     defaultPick: string | null
   ): void => {
-    setFiles(pulledFiles);
+    commitFiles(pulledFiles);
     setActiveFilePath(defaultPick);
     setAttachedPaths(defaultPick ? [defaultPick] : []);
     setPreviewEdit(null);
   };
 
   const markWorkspacePushed = (syncedFileShas: Record<string, string>): void => {
-    setFiles((prev) =>
-      prev
+    commitFiles(
+      filesRef.current
         .filter((f) => !f.deleted)
         .map((f) => ({
           ...f,

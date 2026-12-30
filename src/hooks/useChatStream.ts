@@ -30,6 +30,13 @@ import {
 } from '../lib/fileParser';
 import type { PushToastFn } from './useToasts';
 
+/**
+ * Tag <read_file ... /> adalah instruksi internal Sandbox untuk memuat isi file.
+ * Tag ini tidak boleh tampil mentah di UI, jadi dibersihkan dari konten final.
+ */
+const READ_FILE_TAG_RE = /<read_file\b[^>]*\/?>(?:[\s\S]*?<\/read_file>)?/gi;
+const stripReadFileTags = (text: string): string => text.replace(READ_FILE_TAG_RE, '');
+
 export interface ApplyWorkspaceEditResult {
   ok: boolean;
   error?: string;
@@ -144,6 +151,14 @@ export function useChatStream({
     const proposedEdits = extractProposedEdits(cleanContent).map((e) =>
       prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
     );
+    // Bersihkan tag instruksi <read_file> agar tidak tampil sebagai teks mentah.
+    const strippedContent = stripReadFileTags(cleanContent);
+    const hadReadFileTags = strippedContent !== cleanContent;
+    const displayContent = strippedContent.trim()
+      ? strippedContent
+      : hadReadFileTags
+        ? 'Model meminta membaca file tambahan, tetapi batas konteks Sandbox tercapai. Persempit lampiran atau aktifkan Mode Sandbox Ringan, lalu kirim ulang.'
+        : strippedContent;
     const isTruncated =
       Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
 
@@ -152,7 +167,7 @@ export function useChatStream({
         m.id === assistantId
           ? {
               ...m,
-              content: cleanContent,
+              content: displayContent,
               reasoningContent: result.reasoning
                 ? isContinuation
                   ? `${m.reasoningContent ? `${m.reasoningContent}\n` : ''}${result.reasoning}`
@@ -633,6 +648,9 @@ export function useChatStream({
       )
     );
     setPreviewEdit(null);
+    if (appliedIds.size > 0) {
+      onOpenEditorTab('diff');
+    }
     if (failedPaths.length > 0) {
       pushToast({
         type: 'error',
