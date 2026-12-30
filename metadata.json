@@ -1,0 +1,6 @@
+{
+  "name": "KodeSync Studio",
+  "description": "Chatbox AI berbasis OpenRouter dengan editor payload kustom serta sinkronisasi pull dan push GitHub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

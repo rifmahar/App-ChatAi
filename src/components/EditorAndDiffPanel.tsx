@@ -1,0 +1,301 @@
+import { useMemo } from 'react';
+import {
+  Code2,
+  FileDiff,
+  Paperclip,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { ProposedFileEdit, WorkspaceFile } from '../types';
+import { computeLineDiff, detectLanguageFromPath } from '../lib/diff';
+
+interface EditorAndDiffPanelProps {
+  activeTab: 'editor' | 'diff';
+  onChangeTab: (tab: 'editor' | 'diff') => void;
+  activeFile: WorkspaceFile | null;
+  previewEdit: ProposedFileEdit | null;
+  onClearPreviewEdit: () => void;
+  onApplyPreviewEdit: (edit: ProposedFileEdit) => void;
+  isAttached: boolean;
+  onToggleAttach: (path: string) => void;
+  onUpdateFileContent: (path: string, content: string) => void;
+  onRevertFile: (path: string) => void;
+  onDeleteFile: (path: string) => void;
+  onClose: () => void;
+}
+
+export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
+  const diffTarget = useMemo(() => {
+    if (props.previewEdit) {
+      return {
+        path: props.previewEdit.path,
+        oldText: props.activeFile?.path === props.previewEdit.path ? props.activeFile.content : '',
+        newText: props.previewEdit.action === 'delete' ? '' : props.previewEdit.content,
+        isProposed: true,
+      };
+    }
+    if (!props.activeFile) return null;
+    return {
+      path: props.activeFile.path,
+      oldText: props.activeFile.baseContent ?? '',
+      newText: props.activeFile.deleted ? '' : props.activeFile.content,
+      isProposed: false,
+    };
+  }, [props.previewEdit, props.activeFile]);
+
+  const diffLines = useMemo(() => {
+    if (!diffTarget) return [];
+    return computeLineDiff(diffTarget.oldText, diffTarget.newText);
+  }, [diffTarget]);
+
+  const diffStats = useMemo(() => {
+    let add = 0;
+    let del = 0;
+    for (const l of diffLines) {
+      if (l.type === 'add') add++;
+      if (l.type === 'remove') del++;
+    }
+    return { add, del };
+  }, [diffLines]);
+
+  const lineCount = props.activeFile ? props.activeFile.content.split('\n').length : 0;
+  const isDirty =
+    props.activeFile !== null &&
+    (props.activeFile.baseContent === null ||
+      props.activeFile.content !== props.activeFile.baseContent);
+
+  return (
+    <section className="flex h-full min-w-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      {/* Header tabs — bersih hanya Editor dan Diff */}
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+          <button
+            type="button"
+            onClick={() => props.onChangeTab('editor')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+              props.activeTab === 'editor'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-indigo-600 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+            }`}
+          >
+            <Code2 className="h-3.5 w-3.5" /> Editor
+          </button>
+          <button
+            type="button"
+            onClick={() => props.onChangeTab('diff')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+              props.activeTab === 'diff'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-indigo-600 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+            }`}
+          >
+            <FileDiff className="h-3.5 w-3.5" /> Diff
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {props.activeFile && (
+            <span className="truncate font-mono text-[11.5px] text-slate-500 dark:text-slate-400">
+              {detectLanguageFromPath(props.activeFile.path)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={props.onClose}
+            title="Tutup panel kode"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Editor View */}
+      {props.activeTab === 'editor' && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {!props.activeFile ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+              <Code2 className="h-8 w-8 text-slate-300 dark:text-slate-700" />
+              <p className="mt-3 text-[13px] font-medium text-slate-600 dark:text-slate-300">
+                Pilih file dari panel kiri untuk mulai mengedit
+              </p>
+              <p className="mt-1 text-[12px] text-slate-400">
+                Atau minta AI membuat file baru lewat chatbox.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-mono text-[12px] font-medium text-slate-800 dark:text-slate-200">
+                    {props.activeFile.path}
+                  </span>
+                  {isDirty && (
+                    <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                      Diubah
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => props.onToggleAttach(props.activeFile!.path)}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      props.isAttached
+                        ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200'
+                        : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+                    }`}
+                  >
+                    <Paperclip className="h-3 w-3" />
+                    {props.isAttached ? 'Dilampirkan' : 'Lampirkan'}
+                  </button>
+                  {isDirty && props.activeFile.baseContent !== null && (
+                    <button
+                      type="button"
+                      onClick={() => props.onRevertFile(props.activeFile!.path)}
+                      title="Kembalikan ke versi remote/snapshot"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+                    >
+                      <RotateCcw className="h-3 w-3" /> Reset
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => props.onDeleteFile(props.activeFile!.path)}
+                    title="Hapus file"
+                    className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative flex min-h-0 flex-1 overflow-hidden bg-slate-50/40 dark:bg-slate-950">
+                <div
+                  aria-hidden="true"
+                  className="hidden select-none overflow-hidden border-r border-slate-200 bg-slate-100/70 px-2.5 py-3 text-right font-mono text-[12px] leading-[1.6] tabular-nums text-slate-400 sm:block dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-600"
+                >
+                  {Array.from({ length: Math.min(lineCount, 4000) }, (_, i) => (
+                    <div key={i}>{i + 1}</div>
+                  ))}
+                </div>
+                <textarea
+                  value={props.activeFile.content}
+                  onChange={(e) => props.onUpdateFileContent(props.activeFile!.path, e.target.value)}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none overflow-auto bg-transparent p-3 font-mono text-[12.5px] leading-[1.6] text-slate-900 focus:outline-none dark:text-slate-100"
+                />
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Diff View */}
+      {props.activeTab === 'diff' && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {!diffTarget ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+              <FileDiff className="h-8 w-8 text-slate-300 dark:text-slate-700" />
+              <p className="mt-3 text-[13px] font-medium text-slate-600 dark:text-slate-300">
+                Belum ada file yang dibandingkan
+              </p>
+              <p className="mt-1 text-[12px] text-slate-400">
+                Pilih file dari daftar perubahan di Pengaturan GitHub atau klik Diff pada usulan AI.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-[12px] font-medium text-slate-900 dark:text-white">
+                    {diffTarget.path}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>
+                      {diffTarget.isProposed
+                        ? 'Pratinjau usulan AI vs file lokal'
+                        : 'Snapshot remote vs file lokal'}
+                    </span>
+                    <span>·</span>
+                    <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      +{diffStats.add}
+                    </span>
+                    <span className="font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                      -{diffStats.del}
+                    </span>
+                  </div>
+                </div>
+                {props.previewEdit && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={props.onClearPreviewEdit}
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+                    >
+                      Tutup
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => props.onApplyPreviewEdit(props.previewEdit!)}
+                      className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500"
+                    >
+                      Terapkan Perubahan
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto bg-white font-mono text-[12px] leading-[1.6] dark:bg-slate-950">
+                {diffStats.add === 0 && diffStats.del === 0 ? (
+                  <p className="p-6 text-center font-sans text-[12.5px] text-slate-400">
+                    Tidak ada perbedaan baris antara versi dasar dan isi saat ini.
+                  </p>
+                ) : (
+                  <table className="w-full border-collapse">
+                    <tbody>
+                      {diffLines.map((line, idx) => (
+                        <tr
+                          key={idx}
+                          className={
+                            line.type === 'add'
+                              ? 'bg-emerald-50/90 dark:bg-emerald-950/35'
+                              : line.type === 'remove'
+                              ? 'bg-rose-50/90 dark:bg-rose-950/35'
+                              : ''
+                          }
+                        >
+                          <td className="w-10 select-none border-r border-slate-100 px-2 text-right text-[11px] tabular-nums text-slate-400 dark:border-slate-800/80 dark:text-slate-600">
+                            {line.oldLineNo ?? ''}
+                          </td>
+                          <td className="w-10 select-none border-r border-slate-100 px-2 text-right text-[11px] tabular-nums text-slate-400 dark:border-slate-800/80 dark:text-slate-600">
+                            {line.newLineNo ?? ''}
+                          </td>
+                          <td
+                            className={`w-5 select-none text-center font-semibold ${
+                              line.type === 'add'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : line.type === 'remove'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-slate-300 dark:text-slate-700'
+                            }`}
+                          >
+                            {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                          </td>
+                          <td className="whitespace-pre px-2 text-slate-800 dark:text-slate-200">
+                            {line.content}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

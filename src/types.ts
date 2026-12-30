@@ -1,0 +1,162 @@
+export interface WorkspaceFile {
+  path: string;
+  content: string;
+  baseContent: string | null; // null berarti file baru (belum ada di remote/snapshot)
+  sha?: string;
+  deleted?: boolean;
+}
+
+export interface FileChangeSummary {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  additions: number;
+  deletions: number;
+}
+
+export interface ProposedFileEdit {
+  id: string;
+  path: string;
+  content: string;
+  action: 'upsert' | 'delete';
+  applied?: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  reasoningContent?: string;
+  sandboxReadFiles?: string[];
+  savedMemoryNotes?: string[];
+  createdAt: number;
+  model?: string;
+  attachedFiles?: string[];
+  proposedEdits?: ProposedFileEdit[];
+  rawPayloadPreview?: string;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  error?: boolean;
+  retryPrompt?: string;
+}
+
+export interface OpenRouterModel {
+  id: string;
+  name: string;
+  contextLength?: number;
+  promptPrice?: string;
+  completionPrice?: string;
+}
+
+export interface OpenRouterKeyInfo {
+  valid: boolean;
+  label?: string;
+  usage?: number;
+  limit?: number | null;
+  isFreeTier?: boolean;
+}
+
+export type SettingsTab = 'openrouter' | 'github' | 'context';
+
+export type ContextMemoryLevel = 1 | 2 | 3;
+
+export interface ContextUsageInfo {
+  systemTokens: number;
+  memoryTokens: number;
+  indexTokens: number;
+  filesTokens: number;
+  historyTokens: number;
+  draftTokens: number;
+  totalTokens: number;
+  maxContextTokens: number;
+  memoryLevel: ContextMemoryLevel;
+  includedMessageCount: number;
+  totalMessageCount: number;
+  omittedMessageCount: number;
+  percentUsed: number;
+}
+
+export interface OpenRouterConfig {
+  apiKey: string;
+  endpoint: string;
+  model: string;
+  systemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  maxContextTokens: number;
+  contextMemoryLevel: ContextMemoryLevel;
+  projectMemory: string;
+  topP: number;
+  stream: boolean;
+  mode: 'builder' | 'raw';
+  extraPayloadJson: string; // field tambahan di builder mode
+  rawPayloadTemplate: string; // template JSON penuh di raw mode
+  customHeadersJson: string; // JSON object opsional
+  autoIncludeWorkspaceContext: boolean;
+  sandboxIndexMode: boolean; // kirim indeks pohon file ringan + dukung baca file otomatis (<read_file>)
+}
+
+export interface GitHubUser {
+  login: string;
+  name: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  scopes: string;
+}
+
+export interface GitHubRepo {
+  id: number;
+  name: string;
+  fullName: string;
+  owner: string;
+  private: boolean;
+  defaultBranch: string;
+  description: string;
+  updatedAt: string;
+  htmlUrl: string;
+}
+
+export interface GitHubBranch {
+  name: string;
+  sha: string;
+}
+
+export interface GitHubCommit {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  htmlUrl: string;
+}
+
+export interface ConnectedRepoState {
+  owner: string;
+  repo: string;
+  branch: string;
+  commitSha: string;
+  treeSha: string;
+  lastSyncedAt: number;
+  commitMessage: string;
+  remoteHeadSha?: string;
+  truncated?: boolean;
+  skippedCount?: number;
+}
+
+export interface DiffLine {
+  type: 'context' | 'add' | 'remove';
+  content: string;
+  oldLineNo: number | null;
+  newLineNo: number | null;
+}
+
+export interface ToastItem {
+  id: string;
+  type: 'success' | 'error' | 'info';
+  title: string;
+  detail?: string;
+  linkUrl?: string;
+  linkLabel?: string;
+}
