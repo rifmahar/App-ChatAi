@@ -118,6 +118,11 @@ interface SettingsModalProps {
   driveHistory: DriveChatHistorySectionProps;
 }
 
+/**
+ * Halaman Pengaturan penuh (bukan modal melayang).
+ * Sub-menu ditampilkan sebagai tab horizontal di atas (sticky), ramah mobile,
+ * dan konten dibatasi lebar maksimum agar tidak ada overflow.
+ */
 export function SettingsModal(props: SettingsModalProps) {
   if (!props.open) return null;
 
@@ -173,17 +178,15 @@ export function SettingsModal(props: SettingsModalProps) {
   ];
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 sm:p-6 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
+    <section
       aria-label="Pengaturan Aplikasi"
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden bg-slate-50/70 dark:bg-slate-950"
     >
-      <div className="flex h-full max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-        {/* Header Modal */}
-        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div>
-            <div className="flex items-center gap-2">
+      {/* Header + Navigasi Tab Atas (sticky) — sub menu pindah dari kiri ke atas */}
+      <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
+        <div className="mx-auto flex w-full max-w-5xl items-start justify-between gap-3 px-3 pt-4 sm:px-6">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-display text-[16px] font-semibold text-slate-900 dark:text-white">
                 Pengaturan Aplikasi
               </h2>
@@ -197,7 +200,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 {isAdmin ? 'Admin' : 'User'}
               </span>
             </div>
-            <p className="text-[12px] text-slate-500 dark:text-slate-400">
+            <p className="mt-0.5 hidden text-[12px] text-slate-500 sm:block dark:text-slate-400">
               {isAdmin
                 ? 'Pilih provider, kelola Provider Engine & Google Sheets global, GitHub, serta kapasitas context chat.'
                 : 'Pilih provider AI yang sudah disiapkan Admin, model, GitHub, dan kapasitas context chat.'}
@@ -207,183 +210,182 @@ export function SettingsModal(props: SettingsModalProps) {
             type="button"
             onClick={props.onClose}
             title="Tutup pengaturan"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Body: Sidebar Nav + Content */}
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          {/* Menu Navigasi Kiri / Atas (mobile) */}
-          <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 p-2 md:w-60 md:flex-col md:overflow-x-visible md:border-b-0 md:border-r md:p-3 dark:border-slate-800 dark:bg-slate-950/60">
-            {tabs.map((tab) => {
-              const active = effectiveTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => props.onChangeTab(tab.id)}
-                  className={`flex shrink-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] font-medium transition-colors whitespace-nowrap md:w-full ${
-                    active
-                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80 dark:bg-indigo-950 dark:text-indigo-100 dark:ring-indigo-700'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
-                  }`}
-                >
-                  <span className="flex items-center gap-2">
-                    <span className={active ? 'text-indigo-600 dark:text-indigo-300' : 'text-slate-400'}>
-                      {tab.icon}
-                    </span>
-                    {tab.label}
+        {/* Tab sub-menu horizontal: bisa digeser di layar kecil, tanpa scrollbar terlihat */}
+        <nav
+          aria-label="Menu pengaturan"
+          className="mx-auto mt-3 flex w-full max-w-5xl gap-1.5 overflow-x-auto px-3 pb-3 [scrollbar-width:none] sm:px-6 [&::-webkit-scrollbar]:hidden"
+        >
+          {tabs.map((tab) => {
+            const active = effectiveTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => props.onChangeTab(tab.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-3.5 py-2 text-[12.5px] font-medium transition-colors ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-sm dark:bg-indigo-500'
+                    : 'bg-white text-slate-600 ring-1 ring-slate-200/80 hover:text-slate-900 dark:bg-slate-900 dark:text-slate-400 dark:ring-slate-800 dark:hover:text-indigo-200'
+                }`}
+              >
+                <span className={active ? 'text-white' : 'text-slate-400 dark:text-slate-500'}>
+                  {tab.icon}
+                </span>
+                {tab.label}
+                {tab.meta && (
+                  <span className="hidden font-mono text-[10.5px] font-normal tabular-nums opacity-70 sm:inline">
+                    {tab.meta}
                   </span>
-                  {tab.meta && (
-                    <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
-                      {tab.meta}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Konten Tab */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-5">
-            {effectiveTab === 'openrouter' && (
-              <PilihProviderTab
-                isAdmin={isAdmin}
-                providers={props.providers}
-                configuredSecrets={props.configuredSecrets}
-                activeProviderId={props.activeProviderId}
-                testingProviderId={props.testingProviderId}
-                onSelectProvider={props.onSelectProvider}
-                onTestProviderRow={props.onTestProviderRow}
-                globalSheetsStatus={props.globalSheetsStatus}
-                isSheetsBusy={props.isSheetsBusy}
-                sheetsBusyAction={props.sheetsBusyAction}
-                onLoadSheet={props.onLoadSheet}
-                onOpenEngineTab={isAdmin ? () => props.onChangeTab('engine') : undefined}
-                config={props.config}
-                onUpdateConfig={props.onUpdateConfig}
-                keyInfo={props.keyInfo}
-                models={props.models}
-                isLoadingModels={props.isLoadingModels}
-                onLoadModels={props.onLoadModels}
-              />
-            )}
-
-            {effectiveTab === 'engine' && isAdmin && (
-              <ProviderEngineTab
-                providers={props.providers}
-                configuredSecrets={props.configuredSecrets}
-                activeProviderId={props.activeProviderId}
-                testingProviderId={props.testingProviderId}
-                onSelectProvider={props.onSelectProvider}
-                onOpenAddProvider={props.onOpenAddProvider}
-                onOpenEditProvider={props.onOpenEditProvider}
-                onDeleteProvider={props.onDeleteProvider}
-                onTestProviderRow={props.onTestProviderRow}
-                hasUnsavedSheetChanges={props.hasUnsavedSheetChanges}
-                onOpenSheetsTab={() => props.onChangeTab('sheets')}
-                config={props.config}
-                onUpdateConfig={props.onUpdateConfig}
-                keyInfo={props.keyInfo}
-                isValidatingKey={props.isValidatingKey}
-                onValidateKey={props.onValidateKey}
-                models={props.models}
-                livePayloadPreview={props.livePayloadPreview}
-                livePayloadError={props.livePayloadError}
-              />
-            )}
-
-            {effectiveTab === 'sheets' && isAdmin && (
-              <GoogleSheetsTab
-                globalSheetsStatus={props.globalSheetsStatus}
-                activeSheetMeta={props.activeSheetMeta}
-                sheetsError={props.sheetsError}
-                isSheetsBusy={props.isSheetsBusy}
-                isSavingSheetId={props.isSavingSheetId}
-                sheetsBusyAction={props.sheetsBusyAction}
-                hasUnsavedSheetChanges={props.hasUnsavedSheetChanges}
-                onSaveSpreadsheetId={props.onSaveSpreadsheetId}
-                onRefreshSheetsStatus={props.onRefreshSheetsStatus}
-                onLoadSheet={props.onLoadSheet}
-                onRequestSaveSheet={props.onRequestSaveSheet}
-              />
-            )}
-
-            {effectiveTab === 'github' && (
-              <GitHubSyncTab
-                githubUser={props.githubUser}
-                githubAuthMode={props.githubAuthMode}
-                githubAccounts={props.githubAccounts}
-                oauthConfigured={props.oauthConfigured}
-                oauthCallbackUrl={props.oauthCallbackUrl}
-                isOAuthConnecting={props.isOAuthConnecting}
-                repos={props.repos}
-                selectedRepoFullName={props.selectedRepoFullName}
-                branches={props.branches}
-                selectedBranch={props.selectedBranch}
-                connectedRepo={props.connectedRepo}
-                recentCommits={props.recentCommits}
-                changes={props.changes}
-                isLoadingGh={props.isLoadingGh}
-                isPulling={props.isPulling}
-                isPushing={props.isPushing}
-                isGeneratingCommitMsg={props.isGeneratingCommitMsg}
-                commitMessage={props.commitMessage}
-                onCommitMessageChange={props.onCommitMessageChange}
-                config={props.config}
-                configuredSecrets={props.configuredSecrets}
-                onStartGitHubOAuth={props.onStartGitHubOAuth}
-                onConnectGitHub={props.onConnectGitHub}
-                onSwitchGitHubAccount={props.onSwitchGitHubAccount}
-                onRemoveGitHubAccount={props.onRemoveGitHubAccount}
-                onDisconnectGitHub={props.onDisconnectGitHub}
-                onSelectRepo={props.onSelectRepo}
-                onSelectBranch={props.onSelectBranch}
-                onRefreshRepos={props.onRefreshRepos}
-                onPull={props.onPull}
-                onPush={props.onPush}
-                onCheckRemoteStatus={props.onCheckRemoteStatus}
-                onGenerateCommitMessage={props.onGenerateCommitMessage}
-                onOpenNewRepoModal={props.onOpenNewRepoModal}
-                onOpenNewBranchModal={props.onOpenNewBranchModal}
-                onSelectDiffFile={props.onSelectDiffFile}
-                onRevertFile={props.onRevertFile}
-                onCloseModal={props.onClose}
-                driveConnected={props.driveHistory.driveConnected}
-                driveHasActiveRepoFile={Boolean(props.driveHistory.activeDriveFile)}
-                isSyncingDrive={props.driveHistory.isSyncingDrive}
-                autoSaveDrive={props.driveHistory.autoSaveDrive}
-                onOpenDriveSettings={() => props.onChangeTab('context')}
-                onSaveChatToDrive={props.driveHistory.onSaveToDrive}
-                onLoadChatFromDrive={() => {
-                  if (props.driveHistory.activeDriveFile) {
-                    props.driveHistory.onLoadFromDriveFile(
-                      props.driveHistory.activeDriveFile.fileId
-                    );
-                  }
-                }}
-              />
-            )}
-
-            {effectiveTab === 'context' && (
-              <ContextMemoryTab
-                config={props.config}
-                onUpdateConfig={props.onUpdateConfig}
-                contextUsage={props.contextUsage}
-                totalWorkspaceFiles={props.totalWorkspaceFiles}
-                attachedFileCount={props.attachedFileCount}
-                canSnapshotMemory={props.canSnapshotMemory}
-                onSnapshotMemory={props.onSnapshotMemory}
-                onAttachAllFiles={props.onAttachAllFiles}
-                onClearAttachedFiles={props.onClearAttachedFiles}
-                driveHistory={props.driveHistory}
-              />
-            )}
-          </div>
-        </div>
+                )}
+              </button>
+            );
+          })}
+        </nav>
       </div>
-    </div>
+
+      {/* Konten Tab: lebar terpusat, padding responsif, anti-overflow */}
+      <div className="mx-auto w-full max-w-5xl flex-1 px-3 py-5 sm:px-6 sm:py-7">
+        {effectiveTab === 'openrouter' && (
+          <PilihProviderTab
+            isAdmin={isAdmin}
+            providers={props.providers}
+            configuredSecrets={props.configuredSecrets}
+            activeProviderId={props.activeProviderId}
+            testingProviderId={props.testingProviderId}
+            onSelectProvider={props.onSelectProvider}
+            onTestProviderRow={props.onTestProviderRow}
+            globalSheetsStatus={props.globalSheetsStatus}
+            isSheetsBusy={props.isSheetsBusy}
+            sheetsBusyAction={props.sheetsBusyAction}
+            onLoadSheet={props.onLoadSheet}
+            onOpenEngineTab={isAdmin ? () => props.onChangeTab('engine') : undefined}
+            config={props.config}
+            onUpdateConfig={props.onUpdateConfig}
+            keyInfo={props.keyInfo}
+            models={props.models}
+            isLoadingModels={props.isLoadingModels}
+            onLoadModels={props.onLoadModels}
+          />
+        )}
+
+        {effectiveTab === 'engine' && isAdmin && (
+          <ProviderEngineTab
+            providers={props.providers}
+            configuredSecrets={props.configuredSecrets}
+            activeProviderId={props.activeProviderId}
+            testingProviderId={props.testingProviderId}
+            onSelectProvider={props.onSelectProvider}
+            onOpenAddProvider={props.onOpenAddProvider}
+            onOpenEditProvider={props.onOpenEditProvider}
+            onDeleteProvider={props.onDeleteProvider}
+            onTestProviderRow={props.onTestProviderRow}
+            hasUnsavedSheetChanges={props.hasUnsavedSheetChanges}
+            onOpenSheetsTab={() => props.onChangeTab('sheets')}
+            config={props.config}
+            onUpdateConfig={props.onUpdateConfig}
+            keyInfo={props.keyInfo}
+            isValidatingKey={props.isValidatingKey}
+            onValidateKey={props.onValidateKey}
+            models={props.models}
+            livePayloadPreview={props.livePayloadPreview}
+            livePayloadError={props.livePayloadError}
+          />
+        )}
+
+        {effectiveTab === 'sheets' && isAdmin && (
+          <GoogleSheetsTab
+            globalSheetsStatus={props.globalSheetsStatus}
+            activeSheetMeta={props.activeSheetMeta}
+            sheetsError={props.sheetsError}
+            isSheetsBusy={props.isSheetsBusy}
+            isSavingSheetId={props.isSavingSheetId}
+            sheetsBusyAction={props.sheetsBusyAction}
+            hasUnsavedSheetChanges={props.hasUnsavedSheetChanges}
+            onSaveSpreadsheetId={props.onSaveSpreadsheetId}
+            onRefreshSheetsStatus={props.onRefreshSheetsStatus}
+            onLoadSheet={props.onLoadSheet}
+            onRequestSaveSheet={props.onRequestSaveSheet}
+          />
+        )}
+
+        {effectiveTab === 'github' && (
+          <GitHubSyncTab
+            githubUser={props.githubUser}
+            githubAuthMode={props.githubAuthMode}
+            githubAccounts={props.githubAccounts}
+            oauthConfigured={props.oauthConfigured}
+            oauthCallbackUrl={props.oauthCallbackUrl}
+            isOAuthConnecting={props.isOAuthConnecting}
+            repos={props.repos}
+            selectedRepoFullName={props.selectedRepoFullName}
+            branches={props.branches}
+            selectedBranch={props.selectedBranch}
+            connectedRepo={props.connectedRepo}
+            recentCommits={props.recentCommits}
+            changes={props.changes}
+            isLoadingGh={props.isLoadingGh}
+            isPulling={props.isPulling}
+            isPushing={props.isPushing}
+            isGeneratingCommitMsg={props.isGeneratingCommitMsg}
+            commitMessage={props.commitMessage}
+            onCommitMessageChange={props.onCommitMessageChange}
+            config={props.config}
+            configuredSecrets={props.configuredSecrets}
+            onStartGitHubOAuth={props.onStartGitHubOAuth}
+            onConnectGitHub={props.onConnectGitHub}
+            onSwitchGitHubAccount={props.onSwitchGitHubAccount}
+            onRemoveGitHubAccount={props.onRemoveGitHubAccount}
+            onDisconnectGitHub={props.onDisconnectGitHub}
+            onSelectRepo={props.onSelectRepo}
+            onSelectBranch={props.onSelectBranch}
+            onRefreshRepos={props.onRefreshRepos}
+            onPull={props.onPull}
+            onPush={props.onPush}
+            onCheckRemoteStatus={props.onCheckRemoteStatus}
+            onGenerateCommitMessage={props.onGenerateCommitMessage}
+            onOpenNewRepoModal={props.onOpenNewRepoModal}
+            onOpenNewBranchModal={props.onOpenNewBranchModal}
+            onSelectDiffFile={props.onSelectDiffFile}
+            onRevertFile={props.onRevertFile}
+            onCloseModal={props.onClose}
+            driveConnected={props.driveHistory.driveConnected}
+            driveHasActiveRepoFile={Boolean(props.driveHistory.activeDriveFile)}
+            isSyncingDrive={props.driveHistory.isSyncingDrive}
+            autoSaveDrive={props.driveHistory.autoSaveDrive}
+            onOpenDriveSettings={() => props.onChangeTab('context')}
+            onSaveChatToDrive={props.driveHistory.onSaveToDrive}
+            onLoadChatFromDrive={() => {
+              if (props.driveHistory.activeDriveFile) {
+                props.driveHistory.onLoadFromDriveFile(
+                  props.driveHistory.activeDriveFile.fileId
+                );
+              }
+            }}
+          />
+        )}
+
+        {effectiveTab === 'context' && (
+          <ContextMemoryTab
+            config={props.config}
+            onUpdateConfig={props.onUpdateConfig}
+            contextUsage={props.contextUsage}
+            totalWorkspaceFiles={props.totalWorkspaceFiles}
+            attachedFileCount={props.attachedFileCount}
+            canSnapshotMemory={props.canSnapshotMemory}
+            onSnapshotMemory={props.onSnapshotMemory}
+            onAttachAllFiles={props.onAttachAllFiles}
+            onClearAttachedFiles={props.onClearAttachedFiles}
+            driveHistory={props.driveHistory}
+          />
+        )}
+      </div>
+    </section>
   );
 }

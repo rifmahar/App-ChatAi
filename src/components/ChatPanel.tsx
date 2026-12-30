@@ -16,6 +16,7 @@ import {
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -162,12 +163,18 @@ export function ChatPanel(props: ChatPanelProps) {
 
   return (
     <main className="openrouter-canvas-bg flex h-full min-w-0 flex-1 flex-col">
-      {/* Area percakapan terbuka ala Gemini + nuansa segar OpenRouter AI */}
+      {/* Area percakapan terbuka ala Gemini + nuansa multi-provider segar */}
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 pt-6 pb-4 sm:px-6">
         {props.messages.length === 0 ? (
           <div className="mx-auto flex h-full max-w-3xl flex-col justify-center pb-6">
-            {/* Mark geometris ringkas bergaya OpenRouter */}
-            <div className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-600 dark:border-indigo-900 dark:bg-indigo-950 dark:text-indigo-400">
+            {/* Badge identitas multi-provider */}
+            <span className="mb-5 inline-flex items-center gap-1.5 rounded-full border border-indigo-200/80 bg-indigo-50 px-3 py-1 text-[10.5px] font-semibold uppercase tracking-[0.18em] text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950 dark:text-indigo-300">
+              <Sparkles className="h-3 w-3" />
+              Multi-Provider AI Workspace
+            </span>
+
+            {/* Mark geometris dengan gradasi premium */}
+            <div className="mb-5 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-violet-600 text-white shadow-lg shadow-indigo-500/25 ring-1 ring-indigo-400/40">
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
@@ -175,7 +182,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                className="h-5 w-5"
+                className="h-6 w-6"
                 aria-hidden="true"
               >
                 <path d="M5 12h6l4-6h4" />
@@ -186,14 +193,18 @@ export function ChatPanel(props: ChatPanelProps) {
               </svg>
             </div>
 
-            <h1 className="font-display text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl dark:text-white [text-wrap:balance]">
-              Satu workspace, semua model OpenRouter.
+            <h1 className="font-display text-3xl font-bold tracking-tight text-slate-900 sm:text-[2.6rem] sm:leading-[1.15] dark:text-white [text-wrap:balance]">
+              Satu workspace,{' '}
+              <span className="bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-500 bg-clip-text text-transparent dark:from-indigo-400 dark:via-violet-400 dark:to-fuchsia-400">
+                semua model AI
+              </span>
+              .
             </h1>
-            <p className="mt-2.5 max-w-xl text-[15px] leading-relaxed text-slate-500 dark:text-slate-400">
-              Seluruh struktur proyek otomatis terindeks ringan ala sandbox agar payload tetap cepat hingga 1 juta token, lalu Push ke GitHub.
+            <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-slate-500 dark:text-slate-400">
+              Hubungkan Gemini, Claude, GPT, DeepSeek, dan provider favorit Anda dari satu tempat. Sandbox ringan menjaga payload tetap efisien hingga 1 juta token — lalu Push ke GitHub dengan percaya diri.
             </p>
 
-            {/* Quick Model Switcher bergaya OpenRouter Playground */}
+            {/* Quick Model Switcher: pintasan model populer lintas provider */}
             <div className="mt-5 flex flex-wrap items-center gap-1.5">
               {QUICK_MODELS.map((m) => {
                 const isActive = props.config.model === m.id;

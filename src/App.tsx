@@ -271,7 +271,9 @@ export default function App() {
         onLogout={() => void auth.handleAppLogout()}
       />
 
-      {/* Main Workspace: Chat utama lapang ala Gemini + panel samping on-demand */}
+      {/* Main Workspace: Chat utama lapang ala Gemini + panel samping on-demand.
+          Saat pengaturan dibuka, area kerja digantikan halaman Pengaturan penuh (bukan modal). */}
+      {!settingsOpen && (
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (
           <>
@@ -372,8 +374,9 @@ export default function App() {
           </>
         )}
       </div>
+      )}
 
-      {/* Unified Application Settings Modal */}
+      {/* Halaman Pengaturan penuh — menggantikan modal melayang; TopBar tetap terlihat */}
       <SettingsModal
         open={settingsOpen}
         activeTab={settingsTab}
