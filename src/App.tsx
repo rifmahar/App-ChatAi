@@ -4,6 +4,7 @@ import {
   Code2,
   ExternalLink,
   GitBranch,
+  LogOut,
   Moon,
   PanelLeft,
   Settings,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AIProviderConfig,
   ChatMessage,
   ConnectedRepoState,
   GitHubBranch,
@@ -27,15 +29,23 @@ import type {
 } from './types';
 import {
   DEFAULT_OPENROUTER_CONFIG,
+  DEFAULT_PROVIDERS,
   INITIAL_STARTER_FILES,
 } from './data/starterWorkspace';
 import { getFileChanges } from './lib/diff';
 import { extractMemoryNotes, extractProposedEdits, extractReadFileRequests } from './lib/fileParser';
 import {
+  appAuthGetStatus,
+  appAuthLogin,
+  appAuthLogout,
+  appAuthRegister,
+  buildChatEndpointFromBase,
   buildOpenRouterPayload,
   computeContextUsage,
   createCompactPayloadPreview,
+  fetchConfiguredSecretNames,
   fetchOpenRouterModels,
+  fetchProviderModels,
   formatTokenCount,
   generateSessionMemorySummary,
   ghCreateBranch,
@@ -50,14 +60,29 @@ import {
   ghPullRepo,
   ghPushRepo,
   isHeavyOrBoilerplateFile,
+  normalizeBaseUrlClient,
   normalizeMemoryLevel,
+  onAppAuthRequired,
   sendOpenRouterPayload,
-  validateOpenRouterKey,
+  setAppSessionToken,
+  testProviderConnection,
+  type AppAuthStorage,
+  type AppUser,
 } from './lib/api';
+import {
+  getGlobalSheetMetadata,
+  getGlobalSheetsStatus,
+  loadGlobalProvidersFromSheet,
+  saveGlobalProvidersToSheet,
+  updateGlobalSpreadsheetId,
+  type GlobalSheetsStatus,
+} from './lib/googleSheets';
 import { FileTreePanel } from './components/FileTreePanel';
 import { ChatPanel } from './components/ChatPanel';
 import { EditorAndDiffPanel } from './components/EditorAndDiffPanel';
 import { SettingsModal } from './components/SettingsModal';
+import { ProviderModal } from './components/ProviderModal';
+import { LoginPage } from './components/LoginPage';
 import { NewBranchModal, NewRepoModal } from './components/GitHubModals';
 
 export default function App() {
@@ -111,6 +136,8 @@ export default function App() {
         contextMemoryLevel: normalizeMemoryLevel(parsed.contextMemoryLevel),
         projectMemory: typeof parsed.projectMemory === 'string' ? parsed.projectMemory : '',
         apiKey: '',
+        hasSheetApiKey: false,
+        sheetApiKeyMask: undefined,
       };
     } catch {
       return DEFAULT_OPENROUTER_CONFIG;
@@ -119,12 +146,152 @@ export default function App() {
 
   useEffect(() => {
     try {
-      const { apiKey: _secretKey, ...nonSecretPrefs } = config;
+      const {
+        apiKey: _secretKey,
+        hasSheetApiKey: _hasSheetKey,
+        sheetApiKeyMask: _sheetMask,
+        ...nonSecretPrefs
+      } = config;
       localStorage.setItem('kodesync-openrouter-prefs', JSON.stringify(nonSecretPrefs));
     } catch {
       // Abaikan jika storage tidak tersedia
     }
   }, [config]);
+
+  // State Multi-Provider (metadata non-rahasia disimpan lokal; API Key hanya di memori React)
+  const [providers, setProviders] = useState<AIProviderConfig[]>(() => {
+    try {
+      const raw = localStorage.getItem('kodesync-providers');
+      if (!raw) return DEFAULT_PROVIDERS;
+      const parsed = JSON.parse(raw) as Array<Partial<AIProviderConfig>>;
+      if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_PROVIDERS;
+      const restored = parsed
+        .filter((p) => p && typeof p.id === 'string' && typeof p.baseUrl === 'string')
+        .map((p) => ({
+          id: String(p.id),
+          name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'Custom Provider',
+          baseUrl: normalizeBaseUrlClient(String(p.baseUrl)),
+          apiKey: '',
+          secretEnvName:
+            typeof p.secretEnvName === 'string' && p.secretEnvName.trim()
+              ? p.secretEnvName.trim().toUpperCase()
+              : undefined,
+          model: typeof p.model === 'string' ? p.model : '',
+          models: [] as OpenRouterModel[],
+          keyInfo: null,
+        }));
+      return restored.length > 0 ? restored : DEFAULT_PROVIDERS;
+    } catch {
+      return DEFAULT_PROVIDERS;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      const nonSecretProviders = providers.map(({ id, name, baseUrl, secretEnvName, model }) => ({
+        id,
+        name,
+        baseUrl,
+        secretEnvName,
+        model,
+      }));
+      localStorage.setItem('kodesync-providers', JSON.stringify(nonSecretProviders));
+    } catch {
+      // Abaikan jika storage tidak tersedia
+    }
+  }, [providers]);
+
+  // State Autentikasi Akun (tab Users Google Sheets; token sesi hanya di memori JS)
+  const [appAuthChecking, setAppAuthChecking] = useState(true);
+  const [appAuthenticated, setAppAuthenticated] = useState(false);
+  const [appAuthStorage, setAppAuthStorage] = useState<AppAuthStorage>('local');
+  const [appAuthHasUsers, setAppAuthHasUsers] = useState(true);
+  const [appUser, setAppUser] = useState<AppUser | null>(null);
+  const [appAuthError, setAppAuthError] = useState('');
+  const [appAuthSheetError, setAppAuthSheetError] = useState('');
+  const [appAuthStatusError, setAppAuthStatusError] = useState('');
+  const [isAppAuthSubmitting, setIsAppAuthSubmitting] = useState(false);
+
+  const [configuredSecrets, setConfiguredSecrets] = useState<string[]>([]);
+  const refreshConfiguredSecrets = async (): Promise<void> => {
+    const names = await fetchConfiguredSecretNames();
+    setConfiguredSecrets(names);
+  };
+
+  // State Database Google Sheets Global (via Service Account di server)
+  const [globalSheetsStatus, setGlobalSheetsStatus] = useState<GlobalSheetsStatus>({
+    configured: false,
+    missingEnv: [
+      'GOOGLE_SHEETS_SPREADSHEET_ID',
+      'GOOGLE_SERVICE_ACCOUNT_EMAIL',
+      'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY',
+    ],
+  });
+  const [activeSheetMeta, setActiveSheetMeta] = useState<{
+    spreadsheetId: string;
+    title: string;
+    tabName: string;
+    rowCount: number;
+  } | null>(null);
+  const [sheetsError, setSheetsError] = useState('');
+  const [isSheetsBusy, setIsSheetsBusy] = useState(false);
+  const [isSavingSheetId, setIsSavingSheetId] = useState(false);
+  const [sheetsBusyAction, setSheetsBusyAction] = useState<'load' | 'save' | null>(null);
+  const [confirmSaveSheet, setConfirmSaveSheet] = useState<{
+    spreadsheetId: string;
+    title: string;
+    tabName: string;
+    existingRowCount: number;
+    newRowCount: number;
+  } | null>(null);
+  const [hasUnsavedSheetChanges, setHasUnsavedSheetChanges] = useState(false);
+  const hasAutoLoadedSheetRef = useRef(false);
+
+  useEffect(() => {
+    onAppAuthRequired(() => {
+      setAppAuthenticated(false);
+      setAppAuthError('Sesi login telah berakhir. Silakan masuk kembali.');
+    });
+    return () => onAppAuthRequired(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    appAuthGetStatus()
+      .then((status) => {
+        if (!active) return;
+        setAppAuthStorage(status.storage);
+        setAppAuthHasUsers(status.hasUsers);
+        setAppAuthSheetError(status.sheetError || '');
+        setAppAuthStatusError('');
+        setAppUser(status.user);
+        setAppAuthenticated(status.authenticated);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setAppAuthenticated(false);
+        setAppAuthStatusError(
+          err instanceof Error ? err.message : 'Gagal memeriksa status server.'
+        );
+      })
+      .finally(() => {
+        if (active) setAppAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (appAuthenticated && settingsOpen && settingsTab === 'openrouter') {
+      void refreshConfiguredSecrets();
+      void getGlobalSheetsStatus().then(setGlobalSheetsStatus).catch(() => {});
+    }
+  }, [appAuthenticated, settingsOpen, settingsTab]);
+
+  const [providerModalOpen, setProviderModalOpen] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<AIProviderConfig | null>(null);
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
 
   const [keyInfo, setKeyInfo] = useState<OpenRouterKeyInfo | null>(null);
   const [isValidatingKey, setIsValidatingKey] = useState(false);
@@ -207,46 +374,240 @@ export default function App() {
     [settingsOpen, settingsTab, config, messages, chatInput, files, attachedPaths]
   );
 
+  const activeProviderId = useMemo(() => {
+    if (config.activeProviderId && providers.some((p) => p.id === config.activeProviderId)) {
+      return config.activeProviderId;
+    }
+    return providers[0]?.id || 'prov-openrouter';
+  }, [config.activeProviderId, providers]);
+
+  const isSecretReady = (secretName?: string): boolean =>
+    Boolean(secretName && configuredSecrets.includes(secretName));
+
+  const activeConfigHasAuth =
+    Boolean(config.apiKey.trim()) ||
+    Boolean(config.hasSheetApiKey) ||
+    isSecretReady(config.secretEnvName);
+
+  const applyActiveProviderToConfig = (prov: AIProviderConfig): void => {
+    setConfig((prev) => ({
+      ...prev,
+      activeProviderId: prov.id,
+      providerName: prov.name,
+      hasSheetApiKey: Boolean(prov.hasSheetApiKey) && !prov.clearSheetApiKey,
+      sheetApiKeyMask: prov.clearSheetApiKey ? undefined : prov.sheetApiKeyMask,
+      secretEnvName: prov.secretEnvName,
+      apiKey: prov.apiKey,
+      endpoint: buildChatEndpointFromBase(prov.baseUrl),
+      model: prov.model || prev.model,
+    }));
+    setKeyInfo(prov.keyInfo || null);
+    setModels(prov.models || []);
+  };
+
+  const handleSelectProvider = (providerId: string): void => {
+    const target = providers.find((p) => p.id === providerId);
+    if (!target) return;
+    applyActiveProviderToConfig(target);
+    pushToast({
+      type: 'info',
+      title: `Provider aktif: ${target.name}`,
+      detail: target.model ? `Model: ${target.model}` : target.baseUrl,
+    });
+  };
+
+  const handleSaveProvider = (saved: AIProviderConfig, setAsActive: boolean): void => {
+    setProviders((prev) => {
+      const idx = prev.findIndex((p) => p.id === saved.id);
+      if (idx === -1) return [...prev, saved];
+      const next = [...prev];
+      next[idx] = saved;
+      return next;
+    });
+    if (setAsActive || saved.id === activeProviderId) {
+      applyActiveProviderToConfig(saved);
+    }
+    if (isAdmin && globalSheetsStatus.configured) {
+      setHasUnsavedSheetChanges(true);
+    }
+    pushToast({
+      type: 'success',
+      title: `Provider ${saved.name} diperbarui`,
+      detail:
+        isAdmin && globalSheetsStatus.configured
+          ? 'Klik "Simpan ke Sheet" di Pengaturan agar tersimpan ke tab Providers Google Sheet.'
+          : saved.models.length > 0
+          ? `${saved.models.length} model siap digunakan.`
+          : saved.baseUrl,
+    });
+  };
+
+  const handleDeleteProvider = (providerId: string): void => {
+    if (providers.length <= 1) return;
+    const target = providers.find((p) => p.id === providerId);
+    const remaining = providers.filter((p) => p.id !== providerId);
+    setProviders(remaining);
+    if (activeProviderId === providerId && remaining[0]) {
+      applyActiveProviderToConfig(remaining[0]);
+    }
+    if (isAdmin && globalSheetsStatus.configured) {
+      setHasUnsavedSheetChanges(true);
+    }
+    if (target) {
+      pushToast({
+        type: 'info',
+        title: `Provider ${target.name} dihapus`,
+        detail:
+          isAdmin && globalSheetsStatus.configured
+            ? 'Klik "Simpan ke Sheet" untuk memperbarui tab Providers.'
+            : undefined,
+      });
+    }
+  };
+
+  const handleTestProviderRow = async (providerId: string): Promise<void> => {
+    const target = providers.find((p) => p.id === providerId);
+    if (!target) return;
+    const hasSheetKey = Boolean(target.hasSheetApiKey) && !target.clearSheetApiKey;
+    if (!target.apiKey.trim() && !hasSheetKey && !isSecretReady(target.secretEnvName)) return;
+    setTestingProviderId(providerId);
+    try {
+      const result = await testProviderConnection(
+        target.baseUrl,
+        target.apiKey.trim(),
+        target.secretEnvName,
+        hasSheetKey ? target.id : undefined
+      );
+      const nextModel = target.model.trim() || result.models[0]?.id || '';
+      const updated: AIProviderConfig = {
+        ...target,
+        model: nextModel,
+        models: result.models,
+        keyInfo: result.keyInfo,
+        lastTestOk: true,
+        lastTestError: undefined,
+      };
+      setProviders((prev) => prev.map((p) => (p.id === providerId ? updated : p)));
+      if (providerId === activeProviderId) {
+        applyActiveProviderToConfig(updated);
+      }
+      pushToast({
+        type: 'success',
+        title: `Koneksi ${target.name} berhasil`,
+        detail:
+          result.models.length > 0
+            ? `${result.models.length} model dimuat ke dropdown.`
+            : 'Siap menerima chat.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Periksa Base URL dan API Key.';
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === providerId ? { ...p, lastTestOk: false, lastTestError: msg } : p
+        )
+      );
+      pushToast({
+        type: 'error',
+        title: `Tes koneksi ${target.name} gagal`,
+        detail: msg,
+      });
+    } finally {
+      setTestingProviderId(null);
+    }
+  };
+
   const handleUpdateConfig = (patch: Partial<OpenRouterConfig>): void => {
     setConfig((prev) => ({ ...prev, ...patch }));
     if (patch.apiKey !== undefined) {
       setKeyInfo(null);
     }
+    if (
+      patch.apiKey !== undefined ||
+      patch.model !== undefined ||
+      patch.endpoint !== undefined
+    ) {
+      if (isAdmin && globalSheetsStatus.configured) {
+        setHasUnsavedSheetChanges(true);
+      }
+      setProviders((prev) =>
+        prev.map((p) => {
+          if (p.id !== activeProviderId) return p;
+          return {
+            ...p,
+            apiKey: patch.apiKey !== undefined ? patch.apiKey : p.apiKey,
+            model: patch.model !== undefined ? patch.model : p.model,
+            baseUrl:
+              patch.endpoint !== undefined ? normalizeBaseUrlClient(patch.endpoint) : p.baseUrl,
+            keyInfo: patch.apiKey !== undefined ? null : p.keyInfo,
+            lastTestOk: patch.apiKey !== undefined ? undefined : p.lastTestOk,
+          };
+        })
+      );
+    }
   };
 
   const handleValidateKey = async (): Promise<void> => {
     const trimmedKey = config.apiKey.trim();
-    if (!trimmedKey) return;
+    const secretName = config.secretEnvName;
+    if (!trimmedKey && !config.hasSheetApiKey && !isSecretReady(secretName)) return;
+    const activeProv = providers.find((p) => p.id === activeProviderId);
+    const baseUrl = activeProv?.baseUrl || normalizeBaseUrlClient(config.endpoint);
+    const provName = activeProv?.name || config.providerName || 'Provider';
+
     setIsValidatingKey(true);
     setIsLoadingModels(true);
     try {
-      const [info, loadedModels] = await Promise.all([
-        validateOpenRouterKey(trimmedKey),
-        fetchOpenRouterModels(trimmedKey).catch(() => null),
-      ]);
-      setKeyInfo(info);
-      if (loadedModels && loadedModels.length > 0) {
-        setModels(loadedModels);
-        if (!config.model.trim()) {
-          handleUpdateConfig({ model: loadedModels[0].id });
-        }
+      const result = await testProviderConnection(
+        baseUrl,
+        trimmedKey,
+        secretName,
+        config.hasSheetApiKey ? activeProviderId : undefined
+      );
+      const nextModel = config.model.trim() || result.models[0]?.id || '';
+      setKeyInfo(result.keyInfo);
+      if (result.models.length > 0) {
+        setModels(result.models);
       }
+      if (nextModel !== config.model) {
+        setConfig((prev) => ({ ...prev, model: nextModel }));
+      }
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === activeProviderId
+            ? {
+                ...p,
+                apiKey: trimmedKey,
+                model: nextModel,
+                models: result.models.length > 0 ? result.models : p.models,
+                keyInfo: result.keyInfo,
+                lastTestOk: true,
+                lastTestError: undefined,
+              }
+            : p
+        )
+      );
       pushToast({
         type: 'success',
-        title: 'Koneksi OpenRouter berhasil',
+        title: `Koneksi ${provName} berhasil`,
         detail:
-          loadedModels && loadedModels.length > 0
-            ? `${loadedModels.length} model teks dimuat ke dropdown.${info.label ? ` (${info.label})` : ''}`
-            : info.label
-            ? `Label: ${info.label}`
+          result.models.length > 0
+            ? `${result.models.length} model teks dimuat ke dropdown.${result.keyInfo.label ? ` (${result.keyInfo.label})` : ''}`
+            : result.keyInfo.label
+            ? `Label: ${result.keyInfo.label}`
             : 'Siap menerima payload chat.',
       });
     } catch (err) {
       setKeyInfo(null);
+      const msg = err instanceof Error ? err.message : 'Periksa kembali Base URL dan API Key Anda.';
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === activeProviderId ? { ...p, lastTestOk: false, lastTestError: msg } : p
+        )
+      );
       pushToast({
         type: 'error',
-        title: 'Tes koneksi OpenRouter gagal',
-        detail: err instanceof Error ? err.message : 'Periksa kembali API Key Anda.',
+        title: `Tes koneksi ${provName} gagal`,
+        detail: msg,
       });
     } finally {
       setIsValidatingKey(false);
@@ -255,13 +616,27 @@ export default function App() {
   };
 
   const handleLoadModels = async (): Promise<void> => {
+    const activeProv = providers.find((p) => p.id === activeProviderId);
+    const baseUrl = activeProv?.baseUrl || normalizeBaseUrlClient(config.endpoint);
+    const provName = activeProv?.name || config.providerName || 'Provider';
     setIsLoadingModels(true);
     try {
-      const loaded = await fetchOpenRouterModels(config.apiKey);
+      const loaded =
+        baseUrl.includes('openrouter.ai') && !config.secretEnvName && !config.hasSheetApiKey
+          ? await fetchOpenRouterModels(config.apiKey)
+          : await fetchProviderModels(
+              baseUrl,
+              config.apiKey,
+              config.secretEnvName,
+              config.hasSheetApiKey ? activeProviderId : undefined
+            );
       setModels(loaded);
+      setProviders((prev) =>
+        prev.map((p) => (p.id === activeProviderId ? { ...p, models: loaded } : p))
+      );
       pushToast({
         type: 'success',
-        title: `${loaded.length} model OpenRouter dimuat`,
+        title: `${loaded.length} model ${provName} dimuat`,
       });
     } catch (err) {
       pushToast({
@@ -275,11 +650,36 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (settingsOpen && settingsTab === 'openrouter' && models.length === 0 && !isLoadingModels) {
+    const activeProv = providers.find((p) => p.id === activeProviderId);
+    const isOpenRouter = (activeProv?.baseUrl || config.endpoint).includes('openrouter.ai');
+    if (
+      settingsOpen &&
+      settingsTab === 'openrouter' &&
+      models.length === 0 &&
+      !isLoadingModels &&
+      (isOpenRouter ||
+        Boolean(config.apiKey.trim()) ||
+        Boolean(config.hasSheetApiKey) ||
+        isSecretReady(config.secretEnvName))
+    ) {
       setIsLoadingModels(true);
-      fetchOpenRouterModels(config.apiKey)
+      const req =
+        isOpenRouter && !config.secretEnvName && !config.hasSheetApiKey
+          ? fetchOpenRouterModels(config.apiKey)
+          : fetchProviderModels(
+              activeProv?.baseUrl || config.endpoint,
+              config.apiKey,
+              config.secretEnvName,
+              config.hasSheetApiKey ? activeProviderId : undefined
+            );
+      req
         .then((loaded) => {
-          if (loaded.length > 0) setModels(loaded);
+          if (loaded.length > 0) {
+            setModels(loaded);
+            setProviders((prev) =>
+              prev.map((p) => (p.id === activeProviderId ? { ...p, models: loaded } : p))
+            );
+          }
         })
         .catch(() => {})
         .finally(() => {
@@ -287,7 +687,7 @@ export default function App() {
         });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsOpen, settingsTab]);
+  }, [settingsOpen, settingsTab, activeProviderId]);
 
   // ---------------- File Operations ----------------
 
@@ -503,12 +903,12 @@ export default function App() {
     const text = (overrideText ?? chatInput).trim();
     if (!text || isStreaming) return;
 
-    if (!config.apiKey.trim()) {
+    if (!activeConfigHasAuth) {
       openSettings('openrouter');
       pushToast({
         type: 'info',
-        title: 'API Key OpenRouter diperlukan',
-        detail: 'Masukkan custom API Key OpenRouter di menu Pengaturan.',
+        title: `API Key ${config.providerName || 'Provider'} diperlukan`,
+        detail: 'Isi API Key di Pengaturan lalu klik Simpan ke Sheet, atau tambahkan di Google Sheet global.',
       });
       return;
     }
@@ -618,7 +1018,9 @@ export default function App() {
                 )
               );
             },
-          }
+          },
+          config.secretEnvName,
+          activeProviderId
         );
 
         const proposedSoFar = extractProposedEdits(result.content);
@@ -783,9 +1185,12 @@ export default function App() {
     }
   };
 
-  // Cek status konfigurasi & sesi OAuth saat aplikasi dimuat
+  // Muat status Secrets, GitHub OAuth, dan Database Google Sheets Global setelah login berhasil
   useEffect(() => {
+    if (!appAuthenticated) return;
     let active = true;
+    void refreshConfiguredSecrets();
+
     ghGetOAuthStatus()
       .then((status) => {
         if (!active) return;
@@ -798,11 +1203,23 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    getGlobalSheetsStatus()
+      .then((status) => {
+        if (!active) return;
+        setGlobalSheetsStatus(status);
+        if (status.configured && !hasAutoLoadedSheetRef.current) {
+          hasAutoLoadedSheetRef.current = true;
+          void handleLoadSheet(true);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [appAuthenticated]);
 
   // Listener postMessage popup OAuth dengan validasi exact origin & source
   useEffect(() => {
@@ -1151,7 +1568,7 @@ export default function App() {
   };
 
   const handleGenerateCommitMessage = async (): Promise<void> => {
-    if (!config.apiKey.trim() || changes.length === 0) return;
+    if (!activeConfigHasAuth || changes.length === 0) return;
     setIsGeneratingCommitMsg(true);
     try {
       const summaryLines = changes
@@ -1176,7 +1593,9 @@ export default function App() {
         config.endpoint,
         payload,
         {},
-        { onChunk: () => {} }
+        { onChunk: () => {} },
+        config.secretEnvName,
+        activeProviderId
       );
       const cleaned = result.content.replace(/^["'`]+|["'`]+$/g, '').split('\n')[0].trim();
       if (cleaned) setCommitMessage(cleaned);
@@ -1243,6 +1662,306 @@ export default function App() {
     }
   };
 
+  // ---------------- Login Pribadi & Global Google Sheets Actions ----------------
+
+  const handleAppLogin = async (username: string, password: string): Promise<void> => {
+    setAppAuthError('');
+    setIsAppAuthSubmitting(true);
+    try {
+      const res = await appAuthLogin(username, password);
+      setAppSessionToken(res.token);
+      setAppAuthStorage(res.storage);
+      setAppUser(res.user);
+      setAppAuthHasUsers(true);
+      setAppAuthenticated(true);
+    } catch (err) {
+      setAppAuthError(err instanceof Error ? err.message : 'Login gagal.');
+    } finally {
+      setIsAppAuthSubmitting(false);
+    }
+  };
+
+  const handleAppRegister = async (
+    username: string,
+    name: string,
+    password: string,
+    confirmPassword: string
+  ): Promise<void> => {
+    setAppAuthError('');
+    setIsAppAuthSubmitting(true);
+    try {
+      const res = await appAuthRegister(username, name, password, confirmPassword);
+      setAppSessionToken(res.token);
+      setAppAuthStorage(res.storage);
+      setAppUser(res.user);
+      setAppAuthHasUsers(true);
+      setAppAuthenticated(true);
+      pushToast({
+        type: 'success',
+        title: `Akun @${res.user.username} terdaftar`,
+        detail:
+          res.storage === 'sheets'
+            ? 'Tersimpan di tab Users Google Sheets.'
+            : 'Aktif pada sesi preview lokal.',
+      });
+    } catch (err) {
+      setAppAuthError(err instanceof Error ? err.message : 'Gagal mendaftarkan akun.');
+    } finally {
+      setIsAppAuthSubmitting(false);
+    }
+  };
+
+  const handleAppLogout = async (): Promise<void> => {
+    await appAuthLogout();
+    hasAutoLoadedSheetRef.current = false;
+    setAppAuthenticated(false);
+    setAppUser(null);
+    setSettingsOpen(false);
+    setAppAuthError('');
+    appAuthGetStatus()
+      .then((s) => {
+        setAppAuthStorage(s.storage);
+        setAppAuthHasUsers(s.hasUsers);
+        setAppAuthSheetError(s.sheetError || '');
+        setAppAuthStatusError('');
+      })
+      .catch(() => {});
+  };
+
+  const isAdmin = appUser?.role === 'admin';
+
+  const handleSaveSpreadsheetId = async (rawId: string): Promise<void> => {
+    if (!isAdmin) return;
+    setSheetsError('');
+    setIsSavingSheetId(true);
+    try {
+      const nextStatus = await updateGlobalSpreadsheetId(rawId);
+      setGlobalSheetsStatus(nextStatus);
+      pushToast({
+        type: 'success',
+        title: 'ID Google Sheet disimpan',
+        detail: nextStatus.configured
+          ? `Terhubung ke ${nextStatus.spreadsheetId}. Memuat daftar provider...`
+          : 'Lengkapi Secrets Service Account jika belum aktif.',
+      });
+      if (nextStatus.configured) {
+        await handleLoadSheet(false);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan ID Google Sheet.';
+      setSheetsError(msg);
+      pushToast({ type: 'error', title: 'Gagal menyimpan ID Sheet', detail: msg });
+    } finally {
+      setIsSavingSheetId(false);
+    }
+  };
+
+  const handleRefreshSheetsStatus = async (): Promise<void> => {
+    setSheetsError('');
+    try {
+      const status = await getGlobalSheetsStatus();
+      setGlobalSheetsStatus(status);
+      if (status.configured) {
+        pushToast({ type: 'success', title: 'Google Sheets global terdeteksi!' });
+      }
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Gagal memeriksa status Secrets.');
+    }
+  };
+
+  const handleLoadSheet = async (silent = false): Promise<void> => {
+    setSheetsError('');
+    setIsSheetsBusy(true);
+    setSheetsBusyAction('load');
+    try {
+      const loaded = await loadGlobalProvidersFromSheet();
+      setActiveSheetMeta({
+        spreadsheetId: loaded.metadata.spreadsheetId,
+        title: loaded.metadata.title,
+        tabName: loaded.metadata.tabName,
+        rowCount: loaded.providers.length,
+      });
+      if (loaded.providers.length === 0) {
+        if (!silent) {
+          pushToast({
+            type: 'info',
+            title: 'Sheet global masih kosong',
+            detail: `Tab "${loaded.metadata.tabName}" belum memiliki baris provider HTTPS.`,
+          });
+        }
+        return;
+      }
+
+      // Pertahankan API Key in-memory untuk provider yang cocok berdasarkan ID atau Base URL
+      const mergedProviders: AIProviderConfig[] = loaded.providers.map((row) => {
+        const existing =
+          providers.find((p) => p.id === row.id) ||
+          providers.find(
+            (p) =>
+              normalizeBaseUrlClient(p.baseUrl) === normalizeBaseUrlClient(row.baseUrl)
+          );
+        return {
+          id: row.id,
+          name: row.name,
+          baseUrl: row.baseUrl,
+          apiKey: existing?.apiKey || '',
+          hasSheetApiKey: row.hasSheetApiKey,
+          sheetApiKeyMask: row.sheetApiKeyMask,
+          sheetKeyEncrypted: row.sheetKeyEncrypted,
+          sheetKeyIntegrity: row.sheetKeyIntegrity,
+          clearSheetApiKey: false,
+          secretEnvName: row.secretEnvName,
+          model: row.model,
+          models: existing?.models || [],
+          keyInfo: existing?.keyInfo || null,
+          lastTestOk: existing?.lastTestOk,
+        };
+      });
+
+      setProviders(mergedProviders);
+      setHasUnsavedSheetChanges(false);
+      const nextActive =
+        mergedProviders.find((p) => p.id === loaded.activeProviderId) || mergedProviders[0];
+      if (nextActive) {
+        applyActiveProviderToConfig(nextActive);
+      }
+
+      const keyCount = mergedProviders.filter((p) => p.hasSheetApiKey).length;
+      const plainCount = mergedProviders.filter((p) => p.sheetKeyIntegrity === 'plaintext').length;
+      const badCount = mergedProviders.filter(
+        (p) => p.sheetKeyIntegrity === 'mismatch' || p.sheetKeyIntegrity === 'decrypt_error'
+      ).length;
+      pushToast({
+        type: badCount > 0 ? 'error' : 'success',
+        title: `${mergedProviders.length} provider dimuat dari Sheet global`,
+        detail:
+          badCount > 0
+            ? `${badCount} API Key gagal verifikasi/dekripsi — periksa kunci Secrets atau simpan ulang.`
+            : plainCount > 0
+            ? `${plainCount} key masih teks biasa — klik "Simpan ke Sheet" untuk enkripsi AES+SHA.`
+            : `Tab "${loaded.metadata.tabName}" · ${keyCount} API Key terverifikasi AES+SHA.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memuat dari Google Sheet global.';
+      setSheetsError(msg);
+      if (!silent) {
+        pushToast({ type: 'error', title: 'Gagal memuat Sheet global', detail: msg });
+      }
+    } finally {
+      setIsSheetsBusy(false);
+      setSheetsBusyAction(null);
+    }
+  };
+
+  const handleRequestSaveSheet = async (): Promise<void> => {
+    setSheetsError('');
+    setIsSheetsBusy(true);
+    setSheetsBusyAction('save');
+    try {
+      const meta = await getGlobalSheetMetadata();
+      setConfirmSaveSheet({
+        spreadsheetId: meta.spreadsheetId,
+        title: meta.title,
+        tabName: meta.tabName,
+        existingRowCount: meta.existingRowCount,
+        newRowCount: providers.length,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memeriksa metadata Google Sheet.';
+      setSheetsError(msg);
+      pushToast({ type: 'error', title: 'Gagal memeriksa Sheet global', detail: msg });
+    } finally {
+      setIsSheetsBusy(false);
+      setSheetsBusyAction(null);
+    }
+  };
+
+  const handleConfirmSaveSheet = async (): Promise<void> => {
+    const target = confirmSaveSheet;
+    setConfirmSaveSheet(null);
+    if (!target) return;
+
+    setSheetsError('');
+    setIsSheetsBusy(true);
+    setSheetsBusyAction('save');
+    try {
+      const saved = await saveGlobalProvidersToSheet(providers, activeProviderId);
+      setActiveSheetMeta({
+        spreadsheetId: saved.spreadsheetId,
+        title: saved.title,
+        tabName: saved.tabName,
+        rowCount: saved.updatedRows,
+      });
+
+      // Bersihkan input inline setelah tersimpan ke Sheet dan tampilkan badge ter-masking
+      const updatedProviders = providers.map((p) => {
+        const meta = saved.savedKeyMeta[p.id];
+        if (!meta) return p;
+        return {
+          ...p,
+          apiKey: '',
+          hasSheetApiKey: meta.hasSheetApiKey,
+          sheetApiKeyMask: meta.sheetApiKeyMask,
+          sheetKeyEncrypted: meta.sheetKeyEncrypted,
+          sheetKeyIntegrity: meta.sheetKeyIntegrity,
+          clearSheetApiKey: false,
+        };
+      });
+      setProviders(updatedProviders);
+      setHasUnsavedSheetChanges(false);
+      const activeMeta = saved.savedKeyMeta[activeProviderId];
+      if (activeMeta) {
+        setConfig((prev) => ({
+          ...prev,
+          apiKey: '',
+          hasSheetApiKey: activeMeta.hasSheetApiKey,
+          sheetApiKeyMask: activeMeta.sheetApiKeyMask,
+        }));
+      }
+
+      pushToast({
+        type: 'success',
+        title: `${saved.updatedRows} provider disimpan ke Sheet global`,
+        detail: `Tab "${saved.tabName}" diperbarui (AES-256-GCM + Salt & hash SHA-256+Salt).`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan ke Google Sheet global.';
+      setSheetsError(msg);
+      pushToast({ type: 'error', title: 'Gagal menyimpan Sheet global', detail: msg });
+    } finally {
+      setIsSheetsBusy(false);
+      setSheetsBusyAction(null);
+    }
+  };
+
+  if (appAuthChecking) {
+    return (
+      <div className="openrouter-canvas-bg flex h-screen items-center justify-center text-[13.5px] text-slate-500 dark:text-slate-400">
+        Memeriksa sesi keamanan...
+      </div>
+    );
+  }
+
+  if (!appAuthenticated) {
+    return (
+      <LoginPage
+        storage={appAuthStorage}
+        defaultTab={appAuthHasUsers ? 'login' : 'register'}
+        darkMode={darkMode}
+        isSubmitting={isAppAuthSubmitting}
+        error={appAuthError}
+        sheetError={appAuthSheetError}
+        statusError={appAuthStatusError}
+        onClearError={() => setAppAuthError('')}
+        onToggleTheme={() => setDarkMode((v) => !v)}
+        onLogin={(username, pw) => void handleAppLogin(username, pw)}
+        onRegister={(username, name, pw, confirm) =>
+          void handleAppRegister(username, name, pw, confirm)
+        }
+      />
+    );
+  }
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Top Bar tunggal yang ringkas bergaya OpenRouter AI */}
@@ -1291,10 +2010,15 @@ export default function App() {
           <button
             type="button"
             onClick={() => openSettings('openrouter')}
-            title="Ubah model atau payload OpenRouter"
-            className="inline-flex min-w-0 items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-200 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
+            title="Ubah provider, model, atau payload AI"
+            className="inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-200 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
           >
-            <span className="max-w-[220px] truncate font-mono text-[12px]">
+            {config.providerName && (
+              <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                {config.providerName}
+              </span>
+            )}
+            <span className="max-w-[200px] truncate font-mono text-[12px]">
               {config.model || 'Pilih model'}
             </span>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -1354,6 +2078,18 @@ export default function App() {
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Pengaturan</span>
           </button>
+          <button
+            type="button"
+            onClick={() => void handleAppLogout()}
+            title={
+              appUser
+                ? `Keluar (@${appUser.username} · ${appUser.role === 'admin' ? 'Admin' : 'User'})`
+                : 'Keluar'
+            }
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
         </div>
       </header>
 
@@ -1404,6 +2140,7 @@ export default function App() {
           onClearChat={() => setMessages([])}
           isStreaming={isStreaming}
           config={config}
+          configuredSecrets={configuredSecrets}
           models={models}
           contextUsage={contextUsage}
           totalWorkspaceFiles={totalWorkspaceFiles}
@@ -1456,6 +2193,35 @@ export default function App() {
         activeTab={settingsTab}
         onChangeTab={setSettingsTab}
         onClose={() => setSettingsOpen(false)}
+        providers={providers}
+        configuredSecrets={configuredSecrets}
+        activeProviderId={activeProviderId}
+        testingProviderId={testingProviderId}
+        onSelectProvider={handleSelectProvider}
+        onOpenAddProvider={() => {
+          if (!isAdmin) return;
+          setEditingProvider(null);
+          setProviderModalOpen(true);
+        }}
+        onOpenEditProvider={(prov) => {
+          if (!isAdmin) return;
+          setEditingProvider(prov);
+          setProviderModalOpen(true);
+        }}
+        onDeleteProvider={handleDeleteProvider}
+        onTestProviderRow={(id) => void handleTestProviderRow(id)}
+        userRole={isAdmin ? 'admin' : 'user'}
+        globalSheetsStatus={globalSheetsStatus}
+        activeSheetMeta={activeSheetMeta}
+        sheetsError={sheetsError}
+        isSheetsBusy={isSheetsBusy}
+        isSavingSheetId={isSavingSheetId}
+        sheetsBusyAction={sheetsBusyAction}
+        onSaveSpreadsheetId={handleSaveSpreadsheetId}
+        onRefreshSheetsStatus={() => void handleRefreshSheetsStatus()}
+        onLoadSheet={() => void handleLoadSheet(false)}
+        onRequestSaveSheet={() => void handleRequestSaveSheet()}
+        hasUnsavedSheetChanges={hasUnsavedSheetChanges}
         config={config}
         onUpdateConfig={handleUpdateConfig}
         keyInfo={keyInfo}
@@ -1518,6 +2284,69 @@ export default function App() {
         onSelectDiffFile={handleSelectDiffFile}
         onRevertFile={handleRevertFile}
       />
+
+      {/* Modal Tambah/Edit Provider Multi-Gateway (khusus Admin) */}
+      {isAdmin && (
+        <ProviderModal
+          open={providerModalOpen}
+          editingProvider={editingProvider}
+          configuredSecrets={configuredSecrets}
+          onClose={() => setProviderModalOpen(false)}
+          onSave={handleSaveProvider}
+        />
+      )}
+
+      {/* Modal Konfirmasi Simpan ke Google Sheets (Anti-overwrite tidak sengaja) */}
+      {confirmSaveSheet && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Konfirmasi Simpan ke Google Sheets"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div>
+              <h3 className="font-display text-[15.5px] font-semibold text-slate-900 dark:text-white">
+                Konfirmasi Simpan ke Google Sheets
+              </h3>
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                Isi tab <span className="font-mono font-semibold">{confirmSaveSheet.tabName}</span> pada spreadsheet{' '}
+                <strong>{confirmSaveSheet.title}</strong> akan diganti dengan{' '}
+                <strong>{confirmSaveSheet.newRowCount} baris provider</strong> terbaru.
+              </p>
+            </div>
+            <div className="space-y-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[12px] text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+              <div>
+                Spreadsheet ID:{' '}
+                <span className="font-mono text-[11px]">{confirmSaveSheet.spreadsheetId}</span>
+              </div>
+              <div>
+                Baris saat ini: <strong>{confirmSaveSheet.existingRowCount}</strong> → Baru:{' '}
+                <strong>{confirmSaveSheet.newRowCount}</strong>
+              </div>
+              <div className="text-emerald-700 dark:text-emerald-300">
+                Keamanan: API Key dienkripsi dengan <strong>AES-256-GCM + Salt</strong> acak per baris dan dilengkapi hash integritas <strong>SHA-256 + Salt</strong> di kolom <span className="font-mono">ApiKeyHash</span>.
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmSaveSheet(null)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-[12.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmSaveSheet()}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-[12.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500"
+              >
+                Konfirmasi Simpan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modals GitHub */}
       <NewRepoModal

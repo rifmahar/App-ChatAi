@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   Brain,
   Check,
+  CheckCircle2,
   Copy,
   DownloadCloud,
   ExternalLink,
@@ -12,15 +13,22 @@ import {
   KeyRound,
   Layers,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
+  Server,
+  ShieldCheck,
   Sliders,
   Sparkles,
+  Table2,
+  Trash2,
   UploadCloud,
   X,
 } from 'lucide-react';
 import type {
+  AIProviderConfig,
   ConnectedRepoState,
   ContextUsageInfo,
   FileChangeSummary,
@@ -41,13 +49,37 @@ import {
   PAYLOAD_PRESETS,
 } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
+import type { GlobalSheetsStatus } from '../lib/googleSheets';
 
 interface SettingsModalProps {
   open: boolean;
   activeTab: SettingsTab;
   onChangeTab: (tab: SettingsTab) => void;
   onClose: () => void;
-  // OpenRouter & Payload
+  // Multi-Provider & OpenRouter Payload
+  providers: AIProviderConfig[];
+  configuredSecrets: string[];
+  activeProviderId: string;
+  testingProviderId: string | null;
+  onSelectProvider: (providerId: string) => void;
+  onOpenAddProvider: () => void;
+  onOpenEditProvider: (provider: AIProviderConfig) => void;
+  onDeleteProvider: (providerId: string) => void;
+  onTestProviderRow: (providerId: string) => void;
+  // Role aktif pengguna (Admin: kelola ID Sheet & Endpoint; User: pilih provider)
+  userRole: 'admin' | 'user';
+  // Global Google Sheets Database (1 Sheet global di server tanpa Sign-In Google)
+  globalSheetsStatus: GlobalSheetsStatus;
+  activeSheetMeta: { spreadsheetId: string; title: string; tabName: string; rowCount: number } | null;
+  sheetsError: string;
+  isSheetsBusy: boolean;
+  isSavingSheetId: boolean;
+  sheetsBusyAction: 'load' | 'save' | null;
+  onSaveSpreadsheetId: (rawId: string) => Promise<void>;
+  onRefreshSheetsStatus: () => void;
+  onLoadSheet: () => void;
+  onRequestSaveSheet: () => void;
+  hasUnsavedSheetChanges?: boolean;
   config: OpenRouterConfig;
   onUpdateConfig: (patch: Partial<OpenRouterConfig>) => void;
   keyInfo: OpenRouterKeyInfo | null;
@@ -123,6 +155,8 @@ export function SettingsModal(props: SettingsModalProps) {
   const [showToken, setShowToken] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
   const [repoSearch, setRepoSearch] = useState('');
+  const [sheetIdInput, setSheetIdInput] = useState('');
+  const isAdmin = props.userRole === 'admin';
 
   const availableModels = useMemo(() => {
     const base = props.models.length > 0 ? props.models : CURATED_OPENROUTER_MODELS;
@@ -200,9 +234,9 @@ export function SettingsModal(props: SettingsModalProps) {
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode; meta?: string }> = [
     {
       id: 'openrouter',
-      label: 'OpenRouter & Payload',
+      label: 'Provider & Payload',
       icon: <Sliders className="h-4 w-4 shrink-0" />,
-      meta: props.config.apiKey.trim() ? 'Siap' : 'Kosong',
+      meta: `${props.providers.length} API`,
     },
     {
       id: 'github',
@@ -240,11 +274,24 @@ export function SettingsModal(props: SettingsModalProps) {
         {/* Header Modal */}
         <div className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
           <div>
-            <h2 className="font-display text-[16px] font-semibold text-slate-900 dark:text-white">
-              Pengaturan Aplikasi
-            </h2>
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-[16px] font-semibold text-slate-900 dark:text-white">
+                Pengaturan Aplikasi
+              </h2>
+              <span
+                className={`rounded px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide ${
+                  isAdmin
+                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
+                    : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                }`}
+              >
+                {isAdmin ? 'Admin' : 'User'}
+              </span>
+            </div>
             <p className="text-[12px] text-slate-500 dark:text-slate-400">
-              API Key OpenRouter, payload JSON, GitHub pull/push, dan kapasitas context chat hingga 1 juta token.
+              {isAdmin
+                ? 'Kelola ID Google Sheet, endpoint provider, model, GitHub, dan kapasitas context chat.'
+                : 'Pilih provider AI yang sudah disiapkan Admin, model, GitHub, dan kapasitas context chat.'}
             </p>
           </div>
           <button
@@ -294,16 +341,457 @@ export function SettingsModal(props: SettingsModalProps) {
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {props.activeTab === 'openrouter' && (
               <div className="space-y-5">
-                {/* API Key */}
+                {/* Tabel Multi-Provider Gateway */}
+                <div className="space-y-3 border-b border-slate-200 pb-5 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <Server className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                        <h3 className="font-display text-[14px] font-semibold text-slate-900 dark:text-white">
+                          Daftar Provider AI (Multi-Provider)
+                        </h3>
+                      </div>
+                      <p className="mt-0.5 text-[12px] text-slate-500 dark:text-slate-400">
+                        {isAdmin
+                          ? 'Centang provider aktif, lalu tambah/edit endpoint yang akan tersedia untuk akun User.'
+                          : 'Daftar provider dikelola oleh Admin. Cukup centang provider yang ingin Anda pakai untuk chat.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {!isAdmin && props.globalSheetsStatus.configured && (
+                        <button
+                          type="button"
+                          onClick={props.onLoadSheet}
+                          disabled={props.isSheetsBusy}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[12px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 disabled:opacity-45 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-indigo-950 whitespace-nowrap"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${props.sheetsBusyAction === 'load' ? 'animate-spin' : ''}`}
+                          />
+                          Segarkan
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={props.onOpenAddProvider}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Tambah Provider
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full min-w-[540px] border-collapse text-left text-[12px]">
+                      <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+                        <tr>
+                          <th className="w-12 px-3 py-2.5 text-center">Pakai</th>
+                          <th className="px-3 py-2.5">Provider &amp; Base URL</th>
+                          <th className="px-3 py-2.5">{isAdmin ? 'API Key' : 'Status'}</th>
+                          <th className="px-3 py-2.5">Model</th>
+                          <th className="px-3 py-2.5 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white dark:divide-slate-800 dark:bg-slate-900">
+                        {props.providers.map((prov) => {
+                          const isActive = prov.id === props.activeProviderId;
+                          const isRowTesting = props.testingProviderId === prov.id;
+                          const hasInlineKey = Boolean(prov.apiKey.trim());
+                          const hasSheetKey = Boolean(prov.hasSheetApiKey) && !prov.clearSheetApiKey;
+                          const hasConfiguredSecret = Boolean(
+                            prov.secretEnvName && props.configuredSecrets.includes(prov.secretEnvName)
+                          );
+                          const rowReady = hasInlineKey || hasSheetKey || hasConfiguredSecret;
+                          return (
+                            <tr
+                              key={prov.id}
+                              onClick={() => props.onSelectProvider(prov.id)}
+                              className={`cursor-pointer transition-colors ${
+                                isActive
+                                  ? 'bg-indigo-50/70 dark:bg-indigo-950/60'
+                                  : 'hover:bg-slate-50 dark:hover:bg-indigo-950/30'
+                              }`}
+                            >
+                              <td className="px-3 py-2.5 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={isActive}
+                                  onChange={() => props.onSelectProvider(prov.id)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  aria-label={`Pilih provider ${prov.name}`}
+                                  className="h-4 w-4 cursor-pointer rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                />
+                              </td>
+                              <td className="max-w-[230px] px-3 py-2.5">
+                                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                                  <span className="truncate">{prov.name}</span>
+                                  {prov.lastTestOk && (
+                                    <CheckCircle2
+                                      className="h-3.5 w-3.5 shrink-0 text-emerald-500"
+                                      aria-label="Koneksi terverifikasi"
+                                    />
+                                  )}
+                                </div>
+                                <div
+                                  className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
+                                  title={prov.baseUrl}
+                                >
+                                  {prov.baseUrl}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                {!isAdmin ? (
+                                  rowReady ? (
+                                    <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                      Siap dipakai
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+                                      Belum siap
+                                    </span>
+                                  )
+                                ) : hasInlineKey ? (
+                                  <span
+                                    className="rounded bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300"
+                                    title="Key baru di memori — klik Simpan ke Sheet agar tersimpan permanen"
+                                  >
+                                    ••••{prov.apiKey.trim().slice(-4)} (baru)
+                                  </span>
+                                ) : hasSheetKey ? (
+                                  prov.sheetKeyIntegrity === 'plaintext' ? (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                                      title="Masih teks biasa di Sheet — klik Simpan ke Sheet untuk enkripsi AES-256-GCM + SHA-256+Salt"
+                                    >
+                                      Sheet {prov.sheetApiKeyMask || '••••'} (plain)
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                                      title="Terenkripsi AES-256-GCM + Salt & terverifikasi hash SHA-256+Salt di Google Sheet global"
+                                    >
+                                      <ShieldCheck className="h-3 w-3 shrink-0" />
+                                      AES+SHA {prov.sheetApiKeyMask || '••••'}
+                                    </span>
+                                  )
+                                ) : prov.sheetKeyIntegrity === 'mismatch' ? (
+                                  <span
+                                    className="rounded bg-rose-50 px-2 py-0.5 text-[10.5px] font-medium text-rose-700 dark:bg-rose-950 dark:text-rose-300"
+                                    title="Hash SHA-256+Salt tidak cocok — simpan ulang API Key"
+                                  >
+                                    Hash tidak cocok
+                                  </span>
+                                ) : prov.sheetKeyIntegrity === 'decrypt_error' ? (
+                                  <span
+                                    className="rounded bg-rose-50 px-2 py-0.5 text-[10.5px] font-medium text-rose-700 dark:bg-rose-950 dark:text-rose-300"
+                                    title="Gagal dekripsi — periksa SHEETS_ENCRYPTION_KEY atau APP_ADMIN_PASSWORD"
+                                  >
+                                    Gagal dekripsi
+                                  </span>
+                                ) : hasConfiguredSecret ? (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                                    title="Diambil otomatis dari Settings → Secrets di server"
+                                  >
+                                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                                    {prov.secretEnvName}
+                                  </span>
+                                ) : prov.clearSheetApiKey ? (
+                                  <span className="rounded bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                                    Akan dihapus
+                                  </span>
+                                ) : (
+                                  <span className="rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+                                    Belum diisi
+                                  </span>
+                                )}
+                              </td>
+                              <td className="max-w-[180px] px-3 py-2.5">
+                                <div
+                                  className="truncate font-mono text-[11.5px] text-slate-800 dark:text-slate-200"
+                                  title={prov.model}
+                                >
+                                  {prov.model || '-'}
+                                </div>
+                                {prov.models.length > 0 && (
+                                  <div className="text-[10.5px] text-slate-400">
+                                    {prov.models.length} model siap
+                                  </div>
+                                )}
+                              </td>
+                              <td
+                                className="px-3 py-2.5 text-right whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isRowTesting || !rowReady}
+                                    onClick={() => props.onTestProviderRow(prov.id)}
+                                    title="Tes koneksi dan muat dropdown model"
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+                                  >
+                                    <RefreshCw
+                                      className={`h-3 w-3 ${isRowTesting ? 'animate-spin' : ''}`}
+                                    />
+                                    Tes
+                                  </button>
+                                  {isAdmin && (
+                                    <button
+                                      type="button"
+                                      onClick={() => props.onOpenEditProvider(prov)}
+                                      title="Edit provider"
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                  {isAdmin && props.providers.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => props.onDeleteProvider(prov.id)}
+                                      title="Hapus provider"
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Database Google Sheets Global — Khusus Admin */}
+                  {isAdmin && (
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <Table2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          <h4 className="font-display text-[13.5px] font-semibold text-slate-900 dark:text-white">
+                            Database Google Sheets Global (Otomatis · Tanpa Sign-In Google)
+                          </h4>
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Terhubung ke 1 Google Sheet global via server (kolom <span className="font-mono">ID, Name, BaseURL, Model, ApiKey, ApiKeyHash, SecretEnvName, Active</span>). Setiap API Key dienkripsi <strong>AES-256-GCM + Salt</strong> dan diverifikasi dengan hash <strong>SHA-256 + Salt</strong>.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                            props.globalSheetsStatus.configured
+                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                              : 'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                          }`}
+                        >
+                          {props.globalSheetsStatus.configured
+                            ? 'Sheet Global Aktif'
+                            : 'Perlu Setup Secrets'}
+                        </span>
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                            props.globalSheetsStatus.encryptionReady
+                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                              : 'bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                          }`}
+                        >
+                          {props.globalSheetsStatus.encryptionReady
+                            ? props.globalSheetsStatus.encryptionSource === 'env_key'
+                              ? 'AES+SHA Aktif'
+                              : 'AES+SHA (Admin PW)'
+                            : 'Kunci Enkripsi Belum Ada'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {props.globalSheetsStatus.configured &&
+                      !props.globalSheetsStatus.encryptionReady && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] leading-relaxed text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                          Tambahkan <strong>SHEETS_ENCRYPTION_KEY</strong> (atau <strong>APP_ADMIN_PASSWORD</strong>) di <strong>Settings → Secrets</strong> agar server bisa mengenkripsi API Key (AES-256-GCM + Salt) dan memverifikasi hash <strong>SHA-256 + Salt</strong> sebelum menulis ke Sheet.
+                        </div>
+                      )}
+
+                    {/* Input ID / URL Google Sheet oleh Admin */}
+                    <div className="space-y-1.5">
+                      <label className="text-[11.5px] font-medium text-slate-700 dark:text-slate-300">
+                        ID atau URL Google Sheet Global (Admin)
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={sheetIdInput}
+                          onChange={(e) => setSheetIdInput(e.target.value)}
+                          placeholder={
+                            props.globalSheetsStatus.spreadsheetId
+                              ? `Aktif: ${props.globalSheetsStatus.spreadsheetId}`
+                              : 'Tempel ID atau URL Google Sheet...'
+                          }
+                          className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-[12px] text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          disabled={!sheetIdInput.trim() || props.isSavingSheetId}
+                          onClick={() => {
+                            const val = sheetIdInput.trim();
+                            void props.onSaveSpreadsheetId(val).then(() => setSheetIdInput(''));
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-45 dark:hover:bg-indigo-500 whitespace-nowrap"
+                        >
+                          {props.isSavingSheetId ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Save className="h-3.5 w-3.5" />
+                          )}
+                          Simpan ID Sheet
+                        </button>
+                      </div>
+                    </div>
+
+                    {!props.globalSheetsStatus.configured ? (
+                      <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-[12px] leading-relaxed text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                        <div className="font-semibold">
+                          Setup 1x di Settings → Secrets (tanpa perlu login Google lagi)
+                        </div>
+                        <ol className="list-decimal space-y-1 pl-4 text-[11.5px]">
+                          <li>
+                            Buat <strong>Service Account</strong> di Google Cloud Console, aktifkan <strong>Google Sheets API</strong>, lalu unduh kunci JSON-nya.
+                          </li>
+                          <li>
+                            Bagikan 1 Google Sheet global Anda ke email Service Account tersebut sebagai <strong>Editor</strong>.
+                          </li>
+                          <li>
+                            Tambahkan 3 Secrets berikut di <strong>Settings → Secrets</strong>:
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {[
+                                'GOOGLE_SHEETS_SPREADSHEET_ID',
+                                'GOOGLE_SERVICE_ACCOUNT_EMAIL',
+                                'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY',
+                              ].map((keyName) => {
+                                const missing = props.globalSheetsStatus.missingEnv.includes(keyName);
+                                return (
+                                  <span
+                                    key={keyName}
+                                    className={`rounded border px-2 py-0.5 font-mono text-[10.5px] ${
+                                      missing
+                                        ? 'border-amber-300 bg-white text-amber-800 dark:border-amber-800 dark:bg-slate-950 dark:text-amber-300'
+                                        : 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {missing ? '○ ' : '✓ '}
+                                    {keyName}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </li>
+                        </ol>
+                        <button
+                          type="button"
+                          onClick={props.onRefreshSheetsStatus}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-950 dark:text-amber-200 dark:hover:bg-indigo-950"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Cek Status Secrets
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11.5px] dark:border-slate-800 dark:bg-slate-900">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="truncate font-mono text-slate-800 dark:text-slate-100">
+                              ID: {props.globalSheetsStatus.spreadsheetId}
+                            </div>
+                            {props.globalSheetsStatus.serviceAccountEmail && (
+                              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                Service Account: <span className="font-mono">{props.globalSheetsStatus.serviceAccountEmail}</span>
+                              </div>
+                            )}
+                          </div>
+                          {props.globalSheetsStatus.spreadsheetId && (
+                            <a
+                              href={`https://docs.google.com/spreadsheets/d/${props.globalSheetsStatus.spreadsheetId}/edit`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11.5px] font-medium text-indigo-600 hover:bg-indigo-50 dark:border-slate-700 dark:bg-slate-950 dark:text-indigo-400 dark:hover:bg-indigo-950 whitespace-nowrap"
+                            >
+                              Buka Sheet
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={props.onLoadSheet}
+                            disabled={props.isSheetsBusy}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-800 transition-colors hover:border-indigo-400 hover:text-indigo-700 disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
+                          >
+                            {props.sheetsBusyAction === 'load' ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <DownloadCloud className="h-3.5 w-3.5" />
+                            )}
+                            Muat dari Sheet
+                          </button>
+                          <button
+                            type="button"
+                            onClick={props.onRequestSaveSheet}
+                            disabled={props.isSheetsBusy}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-45 dark:hover:bg-indigo-500 whitespace-nowrap"
+                          >
+                            {props.sheetsBusyAction === 'save' ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Save className="h-3.5 w-3.5" />
+                            )}
+                            Simpan ke Sheet
+                          </button>
+                        </div>
+
+                        {props.hasUnsavedSheetChanges && (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                            Ada perubahan provider / API Key yang <strong>belum tersimpan ke Google Sheet</strong>. Klik <strong>Simpan ke Sheet</strong> lalu <strong>Konfirmasi Simpan</strong> agar tercatat permanen di tab <span className="font-mono">Providers</span>.
+                          </div>
+                        )}
+
+                        {props.activeSheetMeta && (
+                          <div className="text-[11.5px] text-emerald-700 dark:text-emerald-300">
+                            Tersinkron: <strong>{props.activeSheetMeta.title}</strong> · Tab{' '}
+                            <span className="font-mono">{props.activeSheetMeta.tabName}</span> (
+                            {props.activeSheetMeta.rowCount} baris provider)
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {props.sheetsError && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">
+                        {props.sheetsError}
+                      </div>
+                    )}
+                  </div>
+                  )}
+                </div>
+
+                {/* Pengaturan Cepat Provider Aktif (API Key hanya Admin; Dropdown Model untuk semua role) */}
                 <div className="space-y-2.5 border-b border-slate-200 pb-5 dark:border-slate-800">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <KeyRound className="h-4 w-4 text-slate-500" />
                       <h3 className="font-display text-[14px] font-semibold text-slate-900 dark:text-white">
-                        Custom API Key OpenRouter
+                        Provider Aktif: {props.config.providerName || 'OpenRouter'}
                       </h3>
                     </div>
-                    {props.config.apiKey && (
+                    {isAdmin && props.config.apiKey && (
                       <button
                         type="button"
                         onClick={() => props.onUpdateConfig({ apiKey: '' })}
@@ -313,42 +801,84 @@ export function SettingsModal(props: SettingsModalProps) {
                       </button>
                     )}
                   </div>
-                  <p className="text-[12.5px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    API Key dikirim hanya melalui payload ke proxy <span className="font-mono">/api/openrouter/chat</span> dan tidak disimpan di server.
-                  </p>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <input
-                        type={showApiKey ? 'text' : 'password'}
-                        value={props.config.apiKey}
-                        onChange={(e) => props.onUpdateConfig({ apiKey: e.target.value })}
-                        placeholder="sk-or-v1-..."
-                        autoComplete="off"
-                        className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-3 pr-9 font-mono text-[12.5px] text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowApiKey((v) => !v)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-indigo-200"
-                        title={showApiKey ? 'Sembunyikan' : 'Tampilkan'}
-                      >
-                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={props.onValidateKey}
-                      disabled={!props.config.apiKey.trim() || props.isValidatingKey}
-                      title="Verifikasi API Key dan muat daftar model teks OpenRouter"
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-[12.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500 whitespace-nowrap"
-                    >
-                      {props.isValidatingKey ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : null}
-                      {props.isValidatingKey ? 'Menghubungkan...' : 'Tes Koneksi'}
-                    </button>
-                  </div>
+                  {isAdmin && (
+                    <>
+                      <p className="text-[12.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {props.config.hasSheetApiKey ? (
+                          <>
+                            API Key dimuat otomatis dari kolom <span className="font-mono">ApiKey</span> Google Sheet global{' '}
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                              {props.config.sheetApiKeyMask || '••••'}
+                            </span>
+                            . Isi manual di bawah jika ingin menggantinya, lalu klik <strong>Simpan ke Sheet</strong>.
+                          </>
+                        ) : props.config.secretEnvName &&
+                          props.configuredSecrets.includes(props.config.secretEnvName) ? (
+                          <>
+                            Menggunakan cadangan Secret server{' '}
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                              {props.config.secretEnvName}
+                            </span>
+                            . Isi manual di bawah jika ingin menyimpannya ke Google Sheet.
+                          </>
+                        ) : (
+                          <>
+                            Masukkan API Key di sini lalu klik <strong>Simpan ke Sheet</strong> agar tersimpan terenkripsi di Google Sheet global Anda.
+                          </>
+                        )}
+                      </p>
+                      <div className="flex gap-2">
+                        <div className="relative flex-1">
+                          <input
+                            type={showApiKey ? 'text' : 'password'}
+                            value={props.config.apiKey}
+                            onChange={(e) => props.onUpdateConfig({ apiKey: e.target.value })}
+                            placeholder={
+                              props.config.hasSheetApiKey
+                                ? `Kosongkan untuk memakai key Sheet (${props.config.sheetApiKeyMask || '••••'})`
+                                : props.config.secretEnvName &&
+                                  props.configuredSecrets.includes(props.config.secretEnvName)
+                                ? `Kosongkan untuk memakai Secret: ${props.config.secretEnvName}`
+                                : 'sk-...'
+                            }
+                            autoComplete="off"
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-3 pr-9 font-mono text-[12.5px] text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowApiKey((v) => !v)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-indigo-200"
+                            title={showApiKey ? 'Sembunyikan' : 'Tampilkan'}
+                          >
+                            {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={props.onValidateKey}
+                          disabled={
+                            (!props.config.apiKey.trim() &&
+                              !props.config.hasSheetApiKey &&
+                              !(
+                                props.config.secretEnvName &&
+                                props.configuredSecrets.includes(props.config.secretEnvName)
+                              )) ||
+                            props.isValidatingKey
+                          }
+                          title="Verifikasi koneksi dan muat daftar model teks provider aktif"
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-[12.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500 whitespace-nowrap"
+                        >
+                          {props.isValidatingKey ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : null}
+                          {props.isValidatingKey ? 'Menghubungkan...' : 'Tes Koneksi'}
+                        </button>
+                      </div>
+                    </>
+                  )}
                   {props.keyInfo?.valid && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-emerald-700 dark:text-emerald-400">
-                      <span className="font-medium">Terverifikasi OpenRouter</span>
+                      <span className="font-medium">
+                        Terverifikasi {props.config.providerName || 'Provider'}
+                      </span>
                       {props.models.length > 0 && (
                         <span className="font-mono tabular-nums">
                           · {props.models.length} model siap dipilih
@@ -368,11 +898,11 @@ export function SettingsModal(props: SettingsModalProps) {
                     </div>
                   )}
 
-                  {/* Dropdown Pilih Model OpenRouter (otomatis terisi saat Tes Koneksi) */}
+                  {/* Dropdown Pilih Model Provider Aktif (otomatis terisi saat Tes Koneksi) */}
                   <div className="space-y-2 pt-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="text-[12.5px] font-medium text-slate-700 dark:text-slate-300">
-                        Pilih Model OpenRouter{' '}
+                        Pilih Model ({props.config.providerName || 'OpenRouter'}){' '}
                         <span className="font-mono text-[11px] font-normal text-slate-400">
                           ({props.models.length > 0 ? `${availableModels.length} / ${props.models.length} model live` : `${availableModels.length} preset`})
                         </span>
@@ -712,7 +1242,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <div className="grid grid-cols-1 gap-4 border-b border-slate-200 pb-5 sm:grid-cols-2 dark:border-slate-800">
                   <div className="space-y-1">
                     <label className="text-[12px] font-medium text-slate-700 dark:text-slate-300">
-                      Endpoint OpenRouter
+                      Endpoint Chat Completions (Provider Aktif)
                     </label>
                     <input
                       type="text"
@@ -1193,7 +1723,12 @@ export function SettingsModal(props: SettingsModalProps) {
                             onClick={props.onGenerateCommitMessage}
                             disabled={
                               props.changes.length === 0 ||
-                              !props.config.apiKey.trim() ||
+                              (!props.config.apiKey.trim() &&
+                                !props.config.hasSheetApiKey &&
+                                !(
+                                  props.config.secretEnvName &&
+                                  props.configuredSecrets.includes(props.config.secretEnvName)
+                                )) ||
                               props.isGeneratingCommitMsg
                             }
                             className="inline-flex items-center gap-1 text-[11.5px] font-medium text-indigo-600 hover:text-indigo-700 disabled:opacity-40 dark:text-indigo-400 dark:hover:text-indigo-300"

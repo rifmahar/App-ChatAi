@@ -41,6 +41,7 @@ interface ChatPanelProps {
   onClearChat: () => void;
   isStreaming: boolean;
   config: OpenRouterConfig;
+  configuredSecrets: string[];
   models: OpenRouterModel[];
   contextUsage: ContextUsageInfo;
   totalWorkspaceFiles: number;
@@ -122,7 +123,13 @@ export function ChatPanel(props: ChatPanelProps) {
     }
   };
 
-  const hasApiKey = Boolean(props.config.apiKey.trim());
+  const hasServerSecret = Boolean(
+    props.config.secretEnvName && props.configuredSecrets.includes(props.config.secretEnvName)
+  );
+  const hasApiKey =
+    Boolean(props.config.apiKey.trim()) ||
+    Boolean(props.config.hasSheetApiKey) ||
+    hasServerSecret;
   const cu = props.contextUsage;
   const sandboxEnabled =
     props.config.autoIncludeWorkspaceContext && props.config.sandboxIndexMode !== false;
@@ -209,14 +216,14 @@ export function ChatPanel(props: ChatPanelProps) {
               <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 dark:border-amber-900 dark:bg-amber-950">
                 <div className="flex items-center gap-2.5 text-[13px] text-amber-950 dark:text-amber-200">
                   <KeyRound className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span>API Key OpenRouter belum diisi.</span>
+                  <span>API Key {props.config.providerName || 'Provider'} belum diisi.</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => props.onOpenSettingsTab('openrouter')}
                   className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
                 >
-                  Atur API Key
+                  Atur Provider &amp; Key
                 </button>
               </div>
             )}
@@ -301,7 +308,9 @@ export function ChatPanel(props: ChatPanelProps) {
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-slate-500 dark:text-slate-400">
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-                            {msg.error ? 'Kesalahan OpenRouter' : msg.model || 'OpenRouter AI'}
+                            {msg.error
+                              ? `Kesalahan ${props.config.providerName || 'Provider'}`
+                              : msg.model || props.config.providerName || 'AI'}
                           </span>
                           {msg.usage?.totalTokens !== undefined && (
                             <>

@@ -74,7 +74,97 @@ export const DEFAULT_RAW_PAYLOAD_TEMPLATE = JSON.stringify(
   2
 );
 
+export const PROVIDER_PRESETS: Array<{
+  id: string;
+  name: string;
+  baseUrl: string;
+  defaultModel: string;
+  secretEnvName: string;
+  description: string;
+}> = [
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'google/gemini-2.5-flash',
+    secretEnvName: 'OPENROUTER_API_KEY',
+    description: 'Agregator 300+ model (Gemini, Claude, GPT, DeepSeek, :free).',
+  },
+  {
+    id: 'groq',
+    name: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'llama-3.3-70b-versatile',
+    secretEnvName: 'GROQ_API_KEY',
+    description: 'Inferensi ultra-cepat kompatibel OpenAI API.',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    secretEnvName: 'DEEPSEEK_API_KEY',
+    description: 'API resmi DeepSeek V3 & R1.',
+  },
+  {
+    id: 'together',
+    name: 'Together AI',
+    baseUrl: 'https://api.together.xyz/v1',
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    secretEnvName: 'TOGETHER_API_KEY',
+    description: 'Model open-source skala besar & cepat.',
+  },
+  {
+    id: 'fireworks',
+    name: 'Fireworks AI',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    defaultModel: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+    secretEnvName: 'FIREWORKS_API_KEY',
+    description: 'Gateway cepat untuk coding & reasoning.',
+  },
+  {
+    id: 'siliconflow',
+    name: 'SiliconFlow',
+    baseUrl: 'https://api.siliconflow.com/v1',
+    defaultModel: 'Qwen/Qwen2.5-Coder-32B-Instruct',
+    secretEnvName: 'SILICONFLOW_API_KEY',
+    description: 'Gateway multi-model Asia dengan harga terjangkau.',
+  },
+  {
+    id: 'mistral',
+    name: 'Mistral AI',
+    baseUrl: 'https://api.mistral.ai/v1',
+    defaultModel: 'codestral-latest',
+    secretEnvName: 'MISTRAL_API_KEY',
+    description: 'Codestral & keluarga model Mistral.',
+  },
+  {
+    id: 'custom',
+    name: 'Custom Gateway',
+    baseUrl: '',
+    defaultModel: '',
+    secretEnvName: 'CUSTOM_AI_API_KEY',
+    description: 'LiteLLM, Cloudflare AI Gateway, atau endpoint OpenAI-compatible lain.',
+  },
+];
+
+export const DEFAULT_PROVIDERS = [
+  {
+    id: 'prov-openrouter',
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    apiKey: '',
+    secretEnvName: 'OPENROUTER_API_KEY',
+    model: 'google/gemini-2.5-flash',
+    models: [] as OpenRouterModel[],
+    keyInfo: null,
+  },
+];
+
 export const DEFAULT_OPENROUTER_CONFIG: OpenRouterConfig = {
+  activeProviderId: 'prov-openrouter',
+  providerName: 'OpenRouter',
+  secretEnvName: 'OPENROUTER_API_KEY',
   apiKey: '',
   endpoint: 'https://openrouter.ai/api/v1/chat/completions',
   model: 'google/gemini-2.5-flash',

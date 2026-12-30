@@ -78,7 +78,30 @@ export interface ContextUsageInfo {
   percentUsed: number;
 }
 
+export interface AIProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string; // Hanya disimpan di memori React saat mengetik / menimpa sementara; tidak pernah ditulis ke localStorage
+  hasSheetApiKey?: boolean; // Menandakan API Key tersimpan di kolom ApiKey Google Sheet global
+  sheetApiKeyMask?: string; // Potongan aman (mis. ••••abcd) untuk ditampilkan di UI
+  sheetKeyEncrypted?: boolean; // True jika terenkripsi AES-256-GCM + Salt di Sheet
+  sheetKeyIntegrity?: 'verified' | 'mismatch' | 'plaintext' | 'decrypt_error' | 'none';
+  clearSheetApiKey?: boolean; // Penanda hapus API Key di Sheet saat tombol Simpan ke Sheet ditekan
+  secretEnvName?: string; // Opsional: nama variabel di Secrets server sebagai cadangan
+  model: string;
+  models: OpenRouterModel[];
+  keyInfo: OpenRouterKeyInfo | null;
+  lastTestOk?: boolean;
+  lastTestError?: string;
+}
+
 export interface OpenRouterConfig {
+  activeProviderId?: string;
+  providerName?: string;
+  hasSheetApiKey?: boolean;
+  sheetApiKeyMask?: string;
+  secretEnvName?: string;
   apiKey: string;
   endpoint: string;
   model: string;

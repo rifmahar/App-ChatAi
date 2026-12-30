@@ -515,15 +515,56 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function fetchJsonSafe<T>(
+// Token sesi login pribadi hanya disimpan di memori JS aktif (tidak pernah di localStorage/sessionStorage).
+let appSessionToken = '';
+let authRequiredCallback: (() => void) | null = null;
+
+export function setAppSessionToken(token: string): void {
+  appSessionToken = token.trim();
+}
+
+export function getAppSessionToken(): string {
+  return appSessionToken;
+}
+
+export function onAppAuthRequired(cb: (() => void) | null): void {
+  authRequiredCallback = cb;
+}
+
+function mergeAppSessionHeaders(initHeaders?: HeadersInit): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (initHeaders instanceof Headers) {
+    initHeaders.forEach((v, k) => {
+      merged[k] = v;
+    });
+  } else if (Array.isArray(initHeaders)) {
+    for (const [k, v] of initHeaders) {
+      merged[k] = v;
+    }
+  } else if (initHeaders) {
+    Object.assign(merged, initHeaders);
+  }
+  if (appSessionToken) {
+    merged['X-App-Session'] = appSessionToken;
+  }
+  return merged;
+}
+
+export async function fetchJsonSafe<T>(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
   fallbackError: string,
   maxHtmlRetries = 2
 ): Promise<{ status: number; ok: boolean; data: T }> {
   let attempt = 0;
+  const urlStr = typeof input === 'string' ? input : input.toString();
+  const isPublicAppAuth = urlStr.startsWith('/api/app-auth/');
+
   while (true) {
-    const res = await fetch(input, init);
+    const res = await fetch(input, {
+      ...init,
+      headers: mergeAppSessionHeaders(init?.headers),
+    });
     const contentType = res.headers.get('content-type') || '';
     const rawText = await res.text();
 
@@ -547,6 +588,16 @@ async function fetchJsonSafe<T>(
 
     try {
       const parsed = JSON.parse(rawText) as T;
+      if (
+        !isPublicAppAuth &&
+        res.status === 401 &&
+        parsed &&
+        typeof parsed === 'object' &&
+        (parsed as { code?: string }).code === 'APP_AUTH_REQUIRED'
+      ) {
+        appSessionToken = '';
+        authRequiredCallback?.();
+      }
       return { status: res.status, ok: res.ok, data: parsed };
     } catch {
       throw new Error(
@@ -556,6 +607,203 @@ async function fetchJsonSafe<T>(
       );
     }
   }
+}
+
+export type AppAuthStorage = 'sheets' | 'local';
+
+export interface AppUser {
+  id: string;
+  username: string;
+  name: string;
+  role: 'admin' | 'user';
+}
+
+export interface AppAuthStatus {
+  authenticated: boolean;
+  storage: AppAuthStorage;
+  hasUsers: boolean;
+  user: AppUser | null;
+  sheetError?: string;
+}
+
+export async function appAuthGetStatus(): Promise<AppAuthStatus> {
+  const { ok, status, data } = await fetchJsonSafe<AppAuthStatus & { error?: string }>(
+    '/api/app-auth/status',
+    undefined,
+    'Gagal memeriksa status login aplikasi.'
+  );
+  if (!ok) {
+    throw new Error(
+      data?.error || `Gagal memeriksa status server (${status}).`
+    );
+  }
+  return data;
+}
+
+export async function appAuthRegister(
+  username: string,
+  name: string,
+  password: string,
+  confirmPassword: string
+): Promise<{ token: string; storage: AppAuthStorage; user: AppUser; expiresAt: number }> {
+  const { ok, data } = await fetchJsonSafe<{
+    token?: string;
+    storage?: AppAuthStorage;
+    user?: AppUser;
+    expiresAt?: number;
+    error?: string;
+  }>(
+    '/api/app-auth/register',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, name, password, confirmPassword }),
+    },
+    'Gagal mendaftarkan akun.',
+    0
+  );
+  if (!ok || !data.token || !data.user) {
+    throw new Error(data.error || 'Gagal mendaftarkan akun.');
+  }
+  appSessionToken = data.token;
+  return {
+    token: data.token,
+    storage: data.storage || 'local',
+    user: data.user,
+    expiresAt: data.expiresAt || Date.now(),
+  };
+}
+
+export async function appAuthLogin(
+  username: string,
+  password: string
+): Promise<{ token: string; storage: AppAuthStorage; user: AppUser; expiresAt: number }> {
+  const { ok, data } = await fetchJsonSafe<{
+    token?: string;
+    storage?: AppAuthStorage;
+    user?: AppUser;
+    expiresAt?: number;
+    error?: string;
+  }>(
+    '/api/app-auth/login',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    },
+    'Login gagal.',
+    0
+  );
+  if (!ok || !data.token || !data.user) {
+    throw new Error(data.error || 'Username atau password salah.');
+  }
+  appSessionToken = data.token;
+  return {
+    token: data.token,
+    storage: data.storage || 'local',
+    user: data.user,
+    expiresAt: data.expiresAt || Date.now(),
+  };
+}
+
+export async function appAuthLogout(): Promise<void> {
+  try {
+    await fetch('/api/app-auth/logout', {
+      method: 'POST',
+      headers: mergeAppSessionHeaders(),
+    });
+  } catch {
+    // Tetap bersihkan token lokal
+  } finally {
+    appSessionToken = '';
+  }
+}
+
+export function normalizeBaseUrlClient(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/models$/i, '')
+    .replace(/\/+$/, '');
+}
+
+export function buildChatEndpointFromBase(baseUrl: string): string {
+  const clean = normalizeBaseUrlClient(baseUrl);
+  return clean ? `${clean}/chat/completions` : 'https://openrouter.ai/api/v1/chat/completions';
+}
+
+export async function fetchConfiguredSecretNames(): Promise<string[]> {
+  try {
+    const { ok, data } = await fetchJsonSafe<{ configured?: string[] }>(
+      '/api/secrets/status',
+      undefined,
+      'Gagal memeriksa daftar Secrets server.'
+    );
+    if (!ok || !Array.isArray(data.configured)) return [];
+    return data.configured;
+  } catch {
+    return [];
+  }
+}
+
+export async function testProviderConnection(
+  baseUrl: string,
+  apiKey: string,
+  secretEnvName?: string,
+  providerId?: string
+): Promise<{ keyInfo: OpenRouterKeyInfo; models: OpenRouterModel[] }> {
+  const { ok, data } = await fetchJsonSafe<{
+    keyInfo?: OpenRouterKeyInfo;
+    models?: OpenRouterModel[];
+    error?: string;
+  }>(
+    '/api/provider/test',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: normalizeBaseUrlClient(baseUrl),
+        apiKey,
+        secretEnvName: secretEnvName?.trim() || undefined,
+        providerId: providerId?.trim() || undefined,
+      }),
+    },
+    'Gagal mengetes koneksi provider.'
+  );
+  if (!ok) {
+    throw new Error(data.error || 'Gagal mengetes koneksi provider.');
+  }
+  return {
+    keyInfo: data.keyInfo || { valid: true },
+    models: data.models || [],
+  };
+}
+
+export async function fetchProviderModels(
+  baseUrl: string,
+  apiKey?: string,
+  secretEnvName?: string,
+  providerId?: string
+): Promise<OpenRouterModel[]> {
+  const { ok, data } = await fetchJsonSafe<{ models?: OpenRouterModel[]; error?: string }>(
+    '/api/provider/models',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: normalizeBaseUrlClient(baseUrl),
+        apiKey: apiKey?.trim() || '',
+        secretEnvName: secretEnvName?.trim() || undefined,
+        providerId: providerId?.trim() || undefined,
+      }),
+    },
+    'Gagal memuat daftar model provider.'
+  );
+  if (!ok) {
+    throw new Error(data.error || 'Gagal memuat daftar model provider.');
+  }
+  return data.models || [];
 }
 
 export async function validateOpenRouterKey(apiKey: string): Promise<OpenRouterKeyInfo> {
@@ -612,18 +860,22 @@ export async function sendOpenRouterPayload(
   endpoint: string,
   payload: Record<string, unknown>,
   customHeaders: Record<string, string>,
-  callbacks: StreamCallbacks
+  callbacks: StreamCallbacks,
+  secretEnvName?: string,
+  providerId?: string
 ): Promise<OpenRouterResponseResult> {
   let res: Response | null = null;
   let contentType = '';
   let bufferedBodyText: string | null = null;
 
   for (let attempt = 0; attempt <= 2; attempt++) {
-    res = await fetch('/api/openrouter/chat', {
+    res = await fetch('/api/provider/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: mergeAppSessionHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         apiKey,
+        secretEnvName: secretEnvName?.trim() || undefined,
+        providerId: providerId?.trim() || undefined,
         endpoint,
         payload,
         customHeaders,
@@ -659,8 +911,12 @@ export async function sendOpenRouterPayload(
     const errText = bufferedBodyText ?? (await res.text());
     let msg = `OpenRouter error (${res.status})`;
     try {
-      const parsed = JSON.parse(errText) as { error?: string };
+      const parsed = JSON.parse(errText) as { error?: string; code?: string };
       if (parsed.error) msg = parsed.error;
+      if (res.status === 401 && parsed.code === 'APP_AUTH_REQUIRED') {
+        appSessionToken = '';
+        authRequiredCallback?.();
+      }
     } catch {
       if (errText) msg = errText.slice(0, 300);
     }
@@ -866,6 +1122,7 @@ export async function ghLogoutOAuth(): Promise<void> {
   await fetch('/api/auth/logout', {
     method: 'POST',
     credentials: 'include',
+    headers: mergeAppSessionHeaders(),
   });
 }
 
