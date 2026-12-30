@@ -7,6 +7,10 @@ import {
   SERVER_TIMEOUT_PRESETS,
 } from '../../data/starterWorkspace';
 import { formatTokenCount } from '../../lib/api';
+import {
+  DriveChatHistorySection,
+  type DriveChatHistorySectionProps,
+} from './DriveChatHistorySection';
 
 interface ContextMemoryTabProps {
   config: OpenRouterConfig;
@@ -18,6 +22,7 @@ interface ContextMemoryTabProps {
   onSnapshotMemory: () => void;
   onAttachAllFiles: () => void;
   onClearAttachedFiles: () => void;
+  driveHistory: DriveChatHistorySectionProps;
 }
 
 export function ContextMemoryTab({
@@ -30,6 +35,7 @@ export function ContextMemoryTab({
   onSnapshotMemory,
   onAttachAllFiles,
   onClearAttachedFiles,
+  driveHistory,
 }: ContextMemoryTabProps) {
   const maxCtx = Math.max(1, cu.maxContextTokens);
   const sysPct = ((cu.systemTokens + cu.memoryTokens + cu.indexTokens) / maxCtx) * 100;
@@ -39,6 +45,8 @@ export function ContextMemoryTab({
 
   return (
     <div className="space-y-6">
+      <DriveChatHistorySection {...driveHistory} />
+
       {/* Context Memory Level 1 - 3 */}
       <div className="space-y-3 border-b border-slate-200 pb-5 dark:border-slate-800">
         <div className="flex flex-wrap items-start justify-between gap-2">

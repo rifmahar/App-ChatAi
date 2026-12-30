@@ -655,6 +655,10 @@ export function useChatStream({
     setMessages([]);
   };
 
+  const replaceMessages = (nextMessages: ChatMessage[]): void => {
+    setMessages(Array.isArray(nextMessages) ? nextMessages : []);
+  };
+
   return {
     messages,
     chatInput,
@@ -668,5 +672,6 @@ export function useChatStream({
     handleApplyAllEdits,
     handlePreviewProposedEdit,
     clearMessages,
+    replaceMessages,
   };
 }

@@ -23,9 +23,11 @@ import { useWorkspaceFiles } from './hooks/useWorkspaceFiles';
 import { useProvidersAndSheets } from './hooks/useProvidersAndSheets';
 import { useChatStream } from './hooks/useChatStream';
 import { useGitHubSync } from './hooks/useGitHubSync';
+import { useDriveChatSync } from './hooks/useDriveChatSync';
 import { TopBar } from './components/layout/TopBar';
 import { ToastStack } from './components/common/ToastStack';
 import { ConfirmSaveSheetModal } from './components/modals/ConfirmSaveSheetModal';
+import { DriveConfirmModal } from './components/modals/DriveConfirmModal';
 import { FileTreePanel } from './components/FileTreePanel';
 import { ChatPanel } from './components/ChatPanel';
 import { EditorAndDiffPanel } from './components/EditorAndDiffPanel';
@@ -112,6 +114,18 @@ export default function App() {
     applyPulledWorkspace: workspace.applyPulledWorkspace,
     markWorkspacePushed: workspace.markWorkspacePushed,
     onAfterPull: handleAfterPull,
+    pushToast,
+  });
+
+  const driveChat = useDriveChatSync({
+    appAuthenticated: auth.appAuthenticated,
+    connectedRepo: github.connectedRepo,
+    messages: chat.messages,
+    isStreaming: chat.isStreaming,
+    config: provState.config,
+    setConfig: provState.setConfig,
+    attachedPaths: workspace.attachedPaths,
+    replaceMessages: chat.replaceMessages,
     pushToast,
   });
 
@@ -277,6 +291,16 @@ export default function App() {
           onPreviewProposedEdit={chat.handlePreviewProposedEdit}
           onApplyProposedEdit={chat.handleApplyProposedEdit}
           onApplyAllEdits={chat.handleApplyAllEdits}
+          driveConnected={driveChat.driveConnected}
+          isSigningInDrive={driveChat.isSigningIn}
+          driveSavedRepoCount={driveChat.driveFiles.length}
+          activeDriveRepoFile={driveChat.activeDriveFile}
+          onSignInDrive={() => void driveChat.handleDriveSignIn()}
+          onRestoreActiveDriveChat={() => {
+            if (driveChat.activeDriveFile) {
+              void driveChat.loadFromDriveFile(driveChat.activeDriveFile.fileId);
+            }
+          }}
         />
 
         {editorOpen && (
@@ -397,6 +421,7 @@ export default function App() {
         onClearAttachedFiles={workspace.handleClearAttachedFiles}
         githubUser={github.githubUser}
         githubAuthMode={github.githubAuthMode}
+        githubAccounts={github.githubAccounts}
         oauthConfigured={github.oauthConfigured}
         oauthCallbackUrl={github.oauthCallbackUrl}
         isOAuthConnecting={github.isOAuthConnecting}
@@ -415,6 +440,8 @@ export default function App() {
         onCommitMessageChange={github.setCommitMessage}
         onStartGitHubOAuth={() => void github.handleStartGitHubOAuth()}
         onConnectGitHub={github.handleConnectGitHub}
+        onSwitchGitHubAccount={github.handleSwitchGitHubAccount}
+        onRemoveGitHubAccount={github.handleRemoveGitHubAccount}
         onDisconnectGitHub={() => void github.handleDisconnectGitHub()}
         onSelectRepo={github.handleSelectRepo}
         onSelectBranch={github.handleSelectBranch}
@@ -427,6 +454,31 @@ export default function App() {
         onOpenNewBranchModal={() => github.setNewBranchModalOpen(true)}
         onSelectDiffFile={workspace.handleSelectDiffFile}
         onRevertFile={workspace.handleRevertFile}
+        driveHistory={{
+          isCheckingAuth: driveChat.isCheckingAuth,
+          needsAuth: driveChat.needsAuth,
+          driveConnected: driveChat.driveConnected,
+          driveUser: driveChat.driveUser,
+          isSigningIn: driveChat.isSigningIn,
+          authNotice: driveChat.authNotice,
+          driveFiles: driveChat.driveFiles,
+          isLoadingFiles: driveChat.isLoadingFiles,
+          isSyncingDrive: driveChat.isSyncingDrive,
+          driveError: driveChat.driveError,
+          lastDriveSyncedAt: driveChat.lastDriveSyncedAt,
+          autoSaveDrive: driveChat.autoSaveDrive,
+          activeRepoKey: driveChat.activeRepoKey,
+          activeFileName: driveChat.activeFileName,
+          activeDriveFile: driveChat.activeDriveFile,
+          currentMessageCount: chat.messages.length,
+          onSignIn: () => void driveChat.handleDriveSignIn(),
+          onLogout: () => void driveChat.handleDriveLogout(),
+          onRefreshFiles: () => void driveChat.refreshDriveFiles(),
+          onSaveToDrive: driveChat.requestSaveToDrive,
+          onLoadFromDriveFile: (fileId) => void driveChat.loadFromDriveFile(fileId),
+          onToggleAutoSave: driveChat.requestToggleAutoSaveDrive,
+          onDeleteDriveFile: driveChat.requestDeleteDriveFile,
+        }}
       />
 
       {/* Modal Tambah/Edit Provider Multi-Gateway (khusus Admin) */}
@@ -444,6 +496,12 @@ export default function App() {
         target={provState.confirmSaveSheet}
         onCancel={() => provState.setConfirmSaveSheet(null)}
         onConfirm={() => void provState.handleConfirmSaveSheet()}
+      />
+
+      <DriveConfirmModal
+        action={driveChat.confirmAction}
+        onCancel={() => driveChat.setConfirmAction(null)}
+        onConfirm={() => void driveChat.handleConfirmAction()}
       />
 
       <NewRepoModal

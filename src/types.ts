@@ -139,6 +139,11 @@ export interface GitHubUser {
   scopes: string;
 }
 
+export interface GitHubSavedAccount extends GitHubUser {
+  authMode: 'oauth' | 'pat';
+  addedAt: number;
+}
+
 export interface GitHubRepo {
   id: number;
   name: string;
@@ -192,4 +197,25 @@ export interface ToastItem {
   detail?: string;
   linkUrl?: string;
   linkLabel?: string;
+}
+
+export interface DriveChatHistoryRecord {
+  version: 1;
+  app: string;
+  repoFullName: string;
+  branch: string;
+  updatedAt: number;
+  projectMemory: string;
+  attachedPaths: string[];
+  messageCount: number;
+  messages: ChatMessage[];
+}
+
+export interface DriveChatFileEntry {
+  fileId: string;
+  name: string;
+  repoFullName: string;
+  modifiedTime: string;
+  sizeBytes: number;
+  messageCount?: number;
 }

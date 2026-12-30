@@ -15,6 +15,7 @@ import type {
   GitHubBranch,
   GitHubCommit,
   GitHubRepo,
+  GitHubSavedAccount,
   GitHubUser,
   OpenRouterConfig,
   OpenRouterKeyInfo,
@@ -28,6 +29,7 @@ import { ProviderEngineTab } from './settings/ProviderEngineTab';
 import { GoogleSheetsTab } from './settings/GoogleSheetsTab';
 import { GitHubSyncTab } from './settings/GitHubSyncTab';
 import { ContextMemoryTab } from './settings/ContextMemoryTab';
+import type { DriveChatHistorySectionProps } from './settings/DriveChatHistorySection';
 
 interface SettingsModalProps {
   open: boolean;
@@ -79,6 +81,7 @@ interface SettingsModalProps {
   // GitHub
   githubUser: GitHubUser | null;
   githubAuthMode: 'oauth' | 'pat' | null;
+  githubAccounts: GitHubSavedAccount[];
   oauthConfigured: boolean;
   oauthCallbackUrl: string;
   isOAuthConnecting: boolean;
@@ -97,6 +100,8 @@ interface SettingsModalProps {
   onCommitMessageChange: (val: string) => void;
   onStartGitHubOAuth: () => void;
   onConnectGitHub: (token: string) => Promise<void>;
+  onSwitchGitHubAccount: (login: string) => Promise<void>;
+  onRemoveGitHubAccount: (login: string) => Promise<void>;
   onDisconnectGitHub: () => void;
   onSelectRepo: (fullName: string) => void;
   onSelectBranch: (branch: string) => void;
@@ -109,6 +114,8 @@ interface SettingsModalProps {
   onOpenNewBranchModal: () => void;
   onSelectDiffFile: (path: string) => void;
   onRevertFile: (path: string) => void;
+  // Google Drive JSON Chat History
+  driveHistory: DriveChatHistorySectionProps;
 }
 
 export function SettingsModal(props: SettingsModalProps) {
@@ -308,6 +315,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <GitHubSyncTab
                 githubUser={props.githubUser}
                 githubAuthMode={props.githubAuthMode}
+                githubAccounts={props.githubAccounts}
                 oauthConfigured={props.oauthConfigured}
                 oauthCallbackUrl={props.oauthCallbackUrl}
                 isOAuthConnecting={props.isOAuthConnecting}
@@ -328,6 +336,8 @@ export function SettingsModal(props: SettingsModalProps) {
                 configuredSecrets={props.configuredSecrets}
                 onStartGitHubOAuth={props.onStartGitHubOAuth}
                 onConnectGitHub={props.onConnectGitHub}
+                onSwitchGitHubAccount={props.onSwitchGitHubAccount}
+                onRemoveGitHubAccount={props.onRemoveGitHubAccount}
                 onDisconnectGitHub={props.onDisconnectGitHub}
                 onSelectRepo={props.onSelectRepo}
                 onSelectBranch={props.onSelectBranch}
@@ -341,6 +351,19 @@ export function SettingsModal(props: SettingsModalProps) {
                 onSelectDiffFile={props.onSelectDiffFile}
                 onRevertFile={props.onRevertFile}
                 onCloseModal={props.onClose}
+                driveConnected={props.driveHistory.driveConnected}
+                driveHasActiveRepoFile={Boolean(props.driveHistory.activeDriveFile)}
+                isSyncingDrive={props.driveHistory.isSyncingDrive}
+                autoSaveDrive={props.driveHistory.autoSaveDrive}
+                onOpenDriveSettings={() => props.onChangeTab('context')}
+                onSaveChatToDrive={props.driveHistory.onSaveToDrive}
+                onLoadChatFromDrive={() => {
+                  if (props.driveHistory.activeDriveFile) {
+                    props.driveHistory.onLoadFromDriveFile(
+                      props.driveHistory.activeDriveFile.fileId
+                    );
+                  }
+                }}
               />
             )}
 
@@ -355,6 +378,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 onSnapshotMemory={props.onSnapshotMemory}
                 onAttachAllFiles={props.onAttachAllFiles}
                 onClearAttachedFiles={props.onClearAttachedFiles}
+                driveHistory={props.driveHistory}
               />
             )}
           </div>

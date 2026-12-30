@@ -2,6 +2,7 @@ import type {
   GitHubBranch,
   GitHubCommit,
   GitHubRepo,
+  GitHubSavedAccount,
   GitHubUser,
 } from '../types';
 import { fetchJsonSafe, mergeAppSessionHeaders } from './httpClient';
@@ -10,6 +11,8 @@ export interface GitHubOAuthStatus {
   connected: boolean;
   configured: boolean;
   callbackUrl: string;
+  accounts?: GitHubSavedAccount[];
+  activeLogin?: string | null;
 }
 
 export async function ghGetOAuthStatus(): Promise<GitHubOAuthStatus> {
@@ -24,6 +27,8 @@ export async function ghGetOAuthStatus(): Promise<GitHubOAuthStatus> {
         connected: false,
         configured: false,
         callbackUrl: `${window.location.origin}/auth/callback`,
+        accounts: [],
+        activeLogin: null,
       };
     }
     return data;
@@ -32,13 +37,18 @@ export async function ghGetOAuthStatus(): Promise<GitHubOAuthStatus> {
       connected: false,
       configured: false,
       callbackUrl: `${window.location.origin}/auth/callback`,
+      accounts: [],
+      activeLogin: null,
     };
   }
 }
 
-export async function ghGetOAuthUrl(): Promise<string> {
+export async function ghGetOAuthUrl(loginHint?: string): Promise<string> {
+  const qs = loginHint?.trim()
+    ? `?login=${encodeURIComponent(loginHint.trim())}`
+    : '';
   const { ok, data } = await fetchJsonSafe<{ url?: string; error?: string }>(
-    '/api/auth/url',
+    `/api/auth/url${qs}`,
     { credentials: 'include' },
     'Gagal mendapatkan URL login GitHub OAuth.'
   );
@@ -54,6 +64,116 @@ export async function ghLogoutOAuth(): Promise<void> {
     credentials: 'include',
     headers: mergeAppSessionHeaders(),
   });
+}
+
+export async function ghListAccounts(): Promise<{
+  accounts: GitHubSavedAccount[];
+  activeLogin: string | null;
+}> {
+  const { ok, data } = await fetchJsonSafe<{
+    accounts?: GitHubSavedAccount[];
+    activeLogin?: string | null;
+    error?: string;
+  }>(
+    '/api/github/accounts',
+    { credentials: 'include' },
+    'Gagal memuat daftar akun GitHub.'
+  );
+  if (!ok) {
+    return { accounts: [], activeLogin: null };
+  }
+  return {
+    accounts: data.accounts || [],
+    activeLogin: data.activeLogin ?? null,
+  };
+}
+
+export async function ghSavePatAccount(token: string): Promise<{
+  account: GitHubSavedAccount | null;
+  accounts: GitHubSavedAccount[];
+  activeLogin: string | null;
+}> {
+  const { ok, data } = await fetchJsonSafe<{
+    account?: GitHubSavedAccount | null;
+    accounts?: GitHubSavedAccount[];
+    activeLogin?: string | null;
+    error?: string;
+  }>(
+    '/api/github/accounts/pat',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    },
+    'Gagal menghubungkan akun GitHub dengan token.',
+    0
+  );
+  if (!ok) {
+    throw new Error(data.error || 'Gagal menghubungkan akun GitHub dengan token.');
+  }
+  return {
+    account: data.account ?? null,
+    accounts: data.accounts || [],
+    activeLogin: data.activeLogin ?? null,
+  };
+}
+
+export async function ghSwitchAccount(login: string): Promise<{
+  account: GitHubSavedAccount | null;
+  accounts: GitHubSavedAccount[];
+  activeLogin: string | null;
+}> {
+  const { ok, data } = await fetchJsonSafe<{
+    account?: GitHubSavedAccount | null;
+    accounts?: GitHubSavedAccount[];
+    activeLogin?: string | null;
+    error?: string;
+  }>(
+    '/api/github/accounts/switch',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login }),
+    },
+    'Gagal mengganti akun GitHub.',
+    0
+  );
+  if (!ok) {
+    throw new Error(data.error || 'Gagal mengganti akun GitHub.');
+  }
+  return {
+    account: data.account ?? null,
+    accounts: data.accounts || [],
+    activeLogin: data.activeLogin ?? null,
+  };
+}
+
+export async function ghRemoveAccount(login: string): Promise<{
+  accounts: GitHubSavedAccount[];
+  activeLogin: string | null;
+}> {
+  const { ok, data } = await fetchJsonSafe<{
+    accounts?: GitHubSavedAccount[];
+    activeLogin?: string | null;
+    error?: string;
+  }>(
+    `/api/github/accounts/${encodeURIComponent(login)}`,
+    {
+      method: 'DELETE',
+      credentials: 'include',
+    },
+    'Gagal menghapus akun GitHub.',
+    0
+  );
+  if (!ok) {
+    throw new Error(data.error || 'Gagal menghapus akun GitHub.');
+  }
+  return {
+    accounts: data.accounts || [],
+    activeLogin: data.activeLogin ?? null,
+  };
 }
 
 function ghAuthHeaders(token: string): Record<string, string> {

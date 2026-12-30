@@ -11,13 +11,17 @@ import {
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
+  getActiveSessionAccount,
   getRedirectUri,
   getSessionEntry,
   getSessionToken,
   isAllowedRequestOrigin,
+  listPublicSessionAccounts,
   parseCookieHeader,
+  removeSessionAccount,
   renderOAuthCallbackHtml,
-  saveSessionToken,
+  switchSessionAccount,
+  upsertSessionAccount,
 } from '../oauthHelpers.ts';
 
 const GITHUB_OAUTH_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
@@ -29,7 +33,6 @@ const BASE_COOKIE_OPTIONS = {
   httpOnly: true,
   secure: true,
   sameSite: 'none' as const,
-  partitioned: true,
   path: '/',
 } as CookieOptions;
 
@@ -37,7 +40,6 @@ const STATE_COOKIE_BASE = {
   httpOnly: true,
   secure: true,
   sameSite: 'none' as const,
-  partitioned: true,
   path: '/auth/callback',
 } as CookieOptions;
 
@@ -90,13 +92,13 @@ async function resolveGitHubAuth(req: Request): Promise<ResolvedGitHubAuth> {
   }
   const cookies = parseCookieHeader(req);
   const sid = cookies[SESSION_COOKIE_NAME];
-  const session = getSessionEntry(sid);
-  if (session) {
+  const account = getActiveSessionAccount(sid);
+  if (account) {
     // Jika token OAuth punya waktu kedaluwarsa dan sudah habis, perbarui otomatis memakai refresh_token
     if (
-      session.tokenExpiresAt &&
-      session.tokenExpiresAt <= Date.now() &&
-      session.refreshToken &&
+      account.tokenExpiresAt &&
+      account.tokenExpiresAt <= Date.now() &&
+      account.refreshToken &&
       process.env['GITHUB_CLIENT_ID'] &&
       process.env['GITHUB_CLIENT_SECRET']
     ) {
@@ -111,7 +113,7 @@ async function resolveGitHubAuth(req: Request): Promise<ResolvedGitHubAuth> {
             client_id: process.env['GITHUB_CLIENT_ID'],
             client_secret: process.env['GITHUB_CLIENT_SECRET'],
             grant_type: 'refresh_token',
-            refresh_token: session.refreshToken,
+            refresh_token: account.refreshToken,
           }),
         });
         const refreshData = (await parseJsonSafe(refreshResp)) as {
@@ -120,19 +122,19 @@ async function resolveGitHubAuth(req: Request): Promise<ResolvedGitHubAuth> {
           expires_in?: number;
         };
         if (refreshResp.ok && refreshData.access_token && sid) {
-          saveSessionToken(
-            sid,
-            refreshData.access_token,
-            refreshData.refresh_token || session.refreshToken,
-            refreshData.expires_in
-          );
+          upsertSessionAccount(sid, {
+            ...account,
+            accessToken: refreshData.access_token,
+            refreshToken: refreshData.refresh_token || account.refreshToken,
+            expiresInSeconds: refreshData.expires_in,
+          });
           return { token: refreshData.access_token, viaCookie: true };
         }
       } catch {
         // Fallback ke token lama bila gagal refresh
       }
     }
-    return { token: session.accessToken, viaCookie: true };
+    return { token: account.accessToken, viaCookie: true };
   }
   return { token: '', viaCookie: false };
 }
@@ -219,13 +221,33 @@ export function mountGitHubOAuthCallbackRoute(app: Express): void {
         throw new Error(tokenData.error_description || tokenData.error || 'Gagal menukar kode OAuth.');
       }
 
-      const sessionId = crypto.randomBytes(32).toString('hex');
-      saveSessionToken(
-        sessionId,
-        tokenData.access_token,
-        tokenData.refresh_token,
-        tokenData.expires_in
-      );
+      const userResp = await ghFetch('/user', tokenData.access_token);
+      const userData = await parseJsonSafe(userResp);
+      if (!userResp.ok || typeof userData.login !== 'string') {
+        throw new Error('Gagal membaca profil akun GitHub setelah login.');
+      }
+
+      const existingSid = cookies[SESSION_COOKIE_NAME];
+      const sessionId =
+        existingSid && getSessionEntry(existingSid)
+          ? existingSid
+          : crypto.randomBytes(32).toString('hex');
+
+      upsertSessionAccount(sessionId, {
+        login: userData.login,
+        name:
+          typeof userData.name === 'string' && userData.name.trim()
+            ? userData.name
+            : userData.login,
+        avatarUrl: typeof userData.avatar_url === 'string' ? userData.avatar_url : '',
+        htmlUrl: typeof userData.html_url === 'string' ? userData.html_url : '',
+        scopes: userResp.headers.get('x-oauth-scopes') || GITHUB_OAUTH_SCOPE,
+        authMode: 'oauth',
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token,
+        expiresInSeconds: tokenData.expires_in,
+      });
+
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
         maxAge: 7 * 24 * 60 * 60 * 1000,
@@ -243,9 +265,9 @@ export function mountGitHubOAuthCallbackRoute(app: Express): void {
 }
 
 export function mountGitHubApiRoutes(app: Express): void {
-  // ---------------- GitHub OAuth 2.0 API Routes ----------------
+  // ---------------- GitHub OAuth 2.0 & Multi-Account Routes ----------------
 
-  app.get('/api/auth/url', (_req: Request, res: Response) => {
+  app.get('/api/auth/url', (req: Request, res: Response) => {
     const clientId = process.env['GITHUB_CLIENT_ID']?.trim();
     const clientSecret = process.env['GITHUB_CLIENT_SECRET']?.trim();
     if (!clientId || !clientSecret) {
@@ -268,6 +290,10 @@ export function mountGitHubApiRoutes(app: Express): void {
       scope: GITHUB_OAUTH_SCOPE,
       state,
     });
+    const rawLogin = typeof req.query['login'] === 'string' ? req.query['login'].trim() : '';
+    if (rawLogin && /^[A-Za-z0-9-]+$/.test(rawLogin)) {
+      params.set('login', rawLogin);
+    }
     res.json({ url: `${GITHUB_OAUTH_AUTHORIZE_URL}?${params.toString()}` });
   });
 
@@ -277,10 +303,13 @@ export function mountGitHubApiRoutes(app: Express): void {
     const configured = Boolean(
       process.env['GITHUB_CLIENT_ID']?.trim() && process.env['GITHUB_CLIENT_SECRET']?.trim()
     );
+    const entry = getSessionEntry(sid);
     res.json({
       connected: Boolean(getSessionToken(sid)),
       configured,
       callbackUrl: getRedirectUri('/auth/callback'),
+      accounts: listPublicSessionAccounts(sid),
+      activeLogin: entry?.activeAccountLogin ?? null,
     });
   });
 
@@ -293,6 +322,138 @@ export function mountGitHubApiRoutes(app: Express): void {
     deleteSessionToken(cookies[SESSION_COOKIE_NAME]);
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
     res.json({ ok: true });
+  });
+
+  // Daftar akun GitHub tersimpan di sesi server (tanpa membocorkan token)
+  app.get('/api/github/accounts', (req: Request, res: Response) => {
+    const cookies = parseCookieHeader(req);
+    const sid = cookies[SESSION_COOKIE_NAME];
+    const entry = getSessionEntry(sid);
+    res.json({
+      accounts: listPublicSessionAccounts(sid),
+      activeLogin: entry?.activeAccountLogin ?? null,
+    });
+  });
+
+  // Tambah atau perbarui akun GitHub menggunakan PAT ke brankas sesi HttpOnly server
+  app.post('/api/github/accounts/pat', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!rawToken) {
+      res.status(400).json({ error: 'Personal Access Token wajib diisi.' });
+      return;
+    }
+
+    try {
+      const upstream = await ghFetch('/user', rawToken);
+      const data = await parseJsonSafe(upstream);
+      if (!upstream.ok || typeof data.login !== 'string') {
+        res.status(upstream.status === 401 ? 401 : 400).json({
+          error:
+            typeof data.message === 'string'
+              ? data.message
+              : 'Token GitHub tidak valid atau kedaluwarsa.',
+        });
+        return;
+      }
+
+      const verifiedLogin = data.login;
+      const cookies = parseCookieHeader(req);
+      const existingSid = cookies[SESSION_COOKIE_NAME];
+      const sessionId =
+        existingSid && getSessionEntry(existingSid)
+          ? existingSid
+          : crypto.randomBytes(32).toString('hex');
+
+      const scopes = upstream.headers.get('x-oauth-scopes') || '';
+      const entry = upsertSessionAccount(sessionId, {
+        login: verifiedLogin,
+        name:
+          typeof data.name === 'string' && data.name.trim() ? data.name : verifiedLogin,
+        avatarUrl: typeof data.avatar_url === 'string' ? data.avatar_url : '',
+        htmlUrl: typeof data.html_url === 'string' ? data.html_url : '',
+        scopes,
+        authMode: 'pat',
+        accessToken: rawToken,
+      });
+
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      const saved = listPublicSessionAccounts(sessionId);
+      const activeAccount =
+        saved.find((a) => a.login.toLowerCase() === verifiedLogin.toLowerCase()) || null;
+      res.json({
+        account: activeAccount,
+        accounts: saved,
+        activeLogin: entry.activeAccountLogin,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memverifikasi token GitHub.',
+      });
+    }
+  });
+
+  // Ganti akun GitHub aktif sekali klik di sesi server
+  app.post('/api/github/accounts/switch', (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const login = typeof req.body?.login === 'string' ? req.body.login.trim() : '';
+    if (!login) {
+      res.status(400).json({ error: 'Username akun GitHub wajib diisi.' });
+      return;
+    }
+
+    const cookies = parseCookieHeader(req);
+    const sid = cookies[SESSION_COOKIE_NAME];
+    const switched = switchSessionAccount(sid, login);
+    if (!switched) {
+      res.status(404).json({
+        error: `Sesi akun @${login} tidak ditemukan di server. Silakan hubungkan kembali.`,
+      });
+      return;
+    }
+
+    const accounts = listPublicSessionAccounts(sid);
+    const activeAccount =
+      accounts.find((a) => a.login.toLowerCase() === switched.login.toLowerCase()) || null;
+    res.json({
+      account: activeAccount,
+      accounts,
+      activeLogin: switched.login,
+    });
+  });
+
+  // Hapus satu akun dari daftar akun terhubung
+  app.delete('/api/github/accounts/:login', (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const login = typeof req.params.login === 'string' ? req.params.login.trim() : '';
+    if (!login) {
+      res.status(400).json({ error: 'Username akun tidak valid.' });
+      return;
+    }
+
+    const cookies = parseCookieHeader(req);
+    const sid = cookies[SESSION_COOKIE_NAME];
+    const { remaining, activeLogin } = removeSessionAccount(sid, login);
+    if (remaining.length === 0) {
+      res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+    }
+    res.json({
+      accounts: remaining,
+      activeLogin,
+    });
   });
 
   // ---------------- GitHub Proxy Routes ----------------

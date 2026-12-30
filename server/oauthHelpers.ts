@@ -5,17 +5,40 @@ const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_STATES = 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_SESSIONS = 5000;
+const MAX_ACCOUNTS_PER_SESSION = 15;
 
 interface PendingStateEntry {
   nonceHash: string;
   expiresAt: number;
 }
 
-export interface SessionEntry {
+export interface GitHubAccountSession {
+  login: string;
+  name: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  scopes: string;
+  authMode: 'oauth' | 'pat';
   accessToken: string;
   refreshToken?: string;
   tokenExpiresAt?: number;
+  addedAt: number;
+}
+
+export interface SessionEntry {
+  accounts: Record<string, GitHubAccountSession>;
+  activeAccountLogin: string | null;
   expiresAt: number;
+}
+
+export interface PublicGitHubAccount {
+  login: string;
+  name: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  scopes: string;
+  authMode: 'oauth' | 'pat';
+  addedAt: number;
 }
 
 const globalStore = globalThis as typeof globalThis & {
@@ -139,13 +162,7 @@ export function consumeOAuthState(
   );
 }
 
-export function saveSessionToken(
-  sessionId: string,
-  accessToken: string,
-  refreshToken?: string,
-  expiresInSeconds?: number
-): void {
-  const now = Date.now();
+function cleanupSessions(now: number): void {
   for (const [key, entry] of sessions.entries()) {
     if (entry.expiresAt <= now) sessions.delete(key);
   }
@@ -154,15 +171,6 @@ export function saveSessionToken(
     if (!oldestKey) break;
     sessions.delete(oldestKey);
   }
-  sessions.set(sessionId, {
-    accessToken,
-    refreshToken,
-    tokenExpiresAt:
-      typeof expiresInSeconds === 'number' && expiresInSeconds > 0
-        ? now + expiresInSeconds * 1000 - 60_000
-        : undefined,
-    expiresAt: now + SESSION_TTL_MS,
-  });
 }
 
 export function getSessionEntry(sessionId: string | undefined): SessionEntry | null {
@@ -176,8 +184,128 @@ export function getSessionEntry(sessionId: string | undefined): SessionEntry | n
   return entry;
 }
 
+export function upsertSessionAccount(
+  sessionId: string,
+  account: Omit<GitHubAccountSession, 'tokenExpiresAt' | 'addedAt'> & {
+    expiresInSeconds?: number;
+    addedAt?: number;
+  }
+): SessionEntry {
+  const now = Date.now();
+  cleanupSessions(now);
+
+  const existing = getSessionEntry(sessionId);
+  const accounts: Record<string, GitHubAccountSession> = existing
+    ? { ...existing.accounts }
+    : {};
+
+  const key = account.login.toLowerCase();
+  if (!accounts[key] && Object.keys(accounts).length >= MAX_ACCOUNTS_PER_SESSION) {
+    const oldest = Object.values(accounts).sort((a, b) => a.addedAt - b.addedAt)[0];
+    if (oldest) {
+      delete accounts[oldest.login.toLowerCase()];
+    }
+  }
+
+  accounts[key] = {
+    login: account.login,
+    name: account.name,
+    avatarUrl: account.avatarUrl,
+    htmlUrl: account.htmlUrl,
+    scopes: account.scopes,
+    authMode: account.authMode,
+    accessToken: account.accessToken,
+    refreshToken: account.refreshToken,
+    tokenExpiresAt:
+      typeof account.expiresInSeconds === 'number' && account.expiresInSeconds > 0
+        ? now + account.expiresInSeconds * 1000 - 60_000
+        : undefined,
+    addedAt: account.addedAt ?? accounts[key]?.addedAt ?? now,
+  };
+
+  const entry: SessionEntry = {
+    accounts,
+    activeAccountLogin: account.login,
+    expiresAt: now + SESSION_TTL_MS,
+  };
+  sessions.set(sessionId, entry);
+  return entry;
+}
+
+export function getActiveSessionAccount(
+  sessionId: string | undefined
+): GitHubAccountSession | null {
+  const entry = getSessionEntry(sessionId);
+  if (!entry) return null;
+  const activeKey = entry.activeAccountLogin?.toLowerCase();
+  if (activeKey && entry.accounts[activeKey]) {
+    return entry.accounts[activeKey];
+  }
+  const first = Object.values(entry.accounts)[0] || null;
+  if (first) {
+    entry.activeAccountLogin = first.login;
+  }
+  return first;
+}
+
+export function switchSessionAccount(
+  sessionId: string | undefined,
+  login: string
+): GitHubAccountSession | null {
+  const entry = getSessionEntry(sessionId);
+  if (!entry) return null;
+  const target = entry.accounts[login.trim().toLowerCase()];
+  if (!target) return null;
+  entry.activeAccountLogin = target.login;
+  entry.expiresAt = Date.now() + SESSION_TTL_MS;
+  return target;
+}
+
+export function removeSessionAccount(
+  sessionId: string | undefined,
+  login: string
+): { remaining: PublicGitHubAccount[]; activeLogin: string | null } {
+  const entry = getSessionEntry(sessionId);
+  if (!entry) return { remaining: [], activeLogin: null };
+  const targetKey = login.trim().toLowerCase();
+  delete entry.accounts[targetKey];
+
+  const remainingAccounts = Object.values(entry.accounts).sort((a, b) => a.addedAt - b.addedAt);
+  if (remainingAccounts.length === 0) {
+    if (sessionId) sessions.delete(sessionId);
+    return { remaining: [], activeLogin: null };
+  }
+
+  if (!entry.activeAccountLogin || entry.activeAccountLogin.toLowerCase() === targetKey) {
+    entry.activeAccountLogin = remainingAccounts[0].login;
+  }
+
+  return {
+    remaining: listPublicSessionAccounts(sessionId),
+    activeLogin: entry.activeAccountLogin,
+  };
+}
+
+export function listPublicSessionAccounts(
+  sessionId: string | undefined
+): PublicGitHubAccount[] {
+  const entry = getSessionEntry(sessionId);
+  if (!entry) return [];
+  return Object.values(entry.accounts)
+    .sort((a, b) => a.addedAt - b.addedAt)
+    .map(({ login, name, avatarUrl, htmlUrl, scopes, authMode, addedAt }) => ({
+      login,
+      name,
+      avatarUrl,
+      htmlUrl,
+      scopes,
+      authMode,
+      addedAt,
+    }));
+}
+
 export function getSessionToken(sessionId: string | undefined): string | null {
-  return getSessionEntry(sessionId)?.accessToken ?? null;
+  return getActiveSessionAccount(sessionId)?.accessToken ?? null;
 }
 
 export function deleteSessionToken(sessionId: string | undefined): void {

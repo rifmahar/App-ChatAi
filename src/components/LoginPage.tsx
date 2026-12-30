@@ -1,6 +1,38 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, Moon, RefreshCw, Sun, User, UserPlus } from 'lucide-react';
+import { Check, Eye, EyeOff, Lock, Moon, RefreshCw, Sun, User, UserPlus } from 'lucide-react';
 import type { AppAuthStorage } from '../lib/api';
+
+const REMEMBER_FLAG_KEY = 'kodesync_remember_username_enabled';
+const REMEMBER_USERNAME_KEY = 'kodesync_saved_username';
+
+function readRememberedAuth(): { remember: boolean; username: string } {
+  try {
+    const remember = window.localStorage.getItem(REMEMBER_FLAG_KEY) === 'true';
+    const saved = remember ? window.localStorage.getItem(REMEMBER_USERNAME_KEY) || '' : '';
+    return { remember, username: saved };
+  } catch {
+    return { remember: false, username: '' };
+  }
+}
+
+function writeRememberedAuth(remember: boolean, username: string): void {
+  try {
+    if (remember) {
+      window.localStorage.setItem(REMEMBER_FLAG_KEY, 'true');
+      const trimmed = username.trim();
+      if (trimmed) {
+        window.localStorage.setItem(REMEMBER_USERNAME_KEY, trimmed);
+      } else {
+        window.localStorage.removeItem(REMEMBER_USERNAME_KEY);
+      }
+    } else {
+      window.localStorage.removeItem(REMEMBER_FLAG_KEY);
+      window.localStorage.removeItem(REMEMBER_USERNAME_KEY);
+    }
+  } catch {
+    // Abaikan jika browser memblokir localStorage
+  }
+}
 
 interface LoginPageProps {
   storage: AppAuthStorage;
@@ -17,8 +49,10 @@ interface LoginPageProps {
 }
 
 export function LoginPage(props: LoginPageProps) {
+  const [initialRemembered] = useState(readRememberedAuth);
   const [tab, setTab] = useState<'login' | 'register'>(props.defaultTab || 'login');
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(initialRemembered.username);
+  const [rememberUsername, setRememberUsername] = useState(initialRemembered.remember);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -31,9 +65,23 @@ export function LoginPage(props: LoginPageProps) {
     props.onClearError();
   };
 
+  const handleUsernameChange = (nextValue: string): void => {
+    setUsername(nextValue);
+    if (rememberUsername) {
+      writeRememberedAuth(true, nextValue);
+    }
+  };
+
+  const handleToggleRememberUsername = (): void => {
+    const next = !rememberUsername;
+    setRememberUsername(next);
+    writeRememberedAuth(next, username);
+  };
+
   const handleSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
     if (!username.trim() || !password) return;
+    writeRememberedAuth(rememberUsername, username);
     if (isRegister) {
       props.onRegister(username.trim(), name.trim(), password, confirmPassword);
     } else {
@@ -145,8 +193,8 @@ export function LoginPage(props: LoginPageProps) {
                 id="app-auth-username"
                 type="text"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                autoFocus
+                onChange={(e) => handleUsernameChange(e.target.value)}
+                autoFocus={!initialRemembered.username}
                 autoComplete="username"
                 placeholder="Username"
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-3.5 text-[13px] text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -168,6 +216,7 @@ export function LoginPage(props: LoginPageProps) {
                 type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                autoFocus={Boolean(initialRemembered.username) && !isRegister}
                 autoComplete={isRegister ? 'new-password' : 'current-password'}
                 placeholder="Password"
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-10 text-[13px] text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -182,6 +231,34 @@ export function LoginPage(props: LoginPageProps) {
               </button>
             </div>
           </div>
+
+          {!isRegister && (
+            <label
+              htmlFor="app-auth-remember-username"
+              className="flex cursor-pointer select-none items-center gap-2.5 pt-0.5"
+            >
+              <input
+                id="app-auth-remember-username"
+                type="checkbox"
+                checked={rememberUsername}
+                onChange={handleToggleRememberUsername}
+                className="sr-only"
+              />
+              <span
+                aria-hidden="true"
+                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                  rememberUsername
+                    ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                    : 'border-slate-300 bg-slate-50 text-transparent hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950'
+                }`}
+              >
+                <Check className="h-3 w-3 stroke-[3]" />
+              </span>
+              <span className="text-[12.5px] text-slate-600 dark:text-slate-300">
+                Ingat username
+              </span>
+            </label>
+          )}
 
           {isRegister && (
             <div className="space-y-1">

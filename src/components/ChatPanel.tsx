@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Code2,
   FileDiff,
   FileText,
@@ -31,6 +32,7 @@ import type {
 import { CURATED_OPENROUTER_MODELS } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
 import { SafeMarkdown } from '../lib/markdown';
+import { GoogleSignInButton } from './common/GoogleSignInButton';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -57,6 +59,12 @@ interface ChatPanelProps {
   onPreviewProposedEdit: (edit: ProposedFileEdit) => void;
   onApplyProposedEdit: (messageId: string, edit: ProposedFileEdit) => void;
   onApplyAllEdits: (messageId: string, edits: ProposedFileEdit[]) => void;
+  driveConnected: boolean;
+  isSigningInDrive: boolean;
+  driveSavedRepoCount: number;
+  activeDriveRepoFile: { repoFullName: string; messageCount?: number } | null;
+  onSignInDrive: () => void;
+  onRestoreActiveDriveChat: () => void;
 }
 
 const QUICK_MODELS = [
@@ -250,6 +258,46 @@ export function ChatPanel(props: ChatPanelProps) {
                   </button>
                 );
               })}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex min-w-0 items-center gap-2.5 text-[12.5px] text-slate-600 dark:text-slate-300">
+                <Cloud className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                {props.driveConnected ? (
+                  <span>
+                    Google Drive terhubung ({props.driveSavedRepoCount} file JSON riwayat chat tersimpan).
+                  </span>
+                ) : (
+                  <span>
+                    Simpan &amp; pulihkan riwayat chat JSON per repo GitHub di Google Drive.
+                  </span>
+                )}
+              </div>
+              {props.driveConnected ? (
+                <div className="flex shrink-0 items-center gap-2">
+                  {props.activeDriveRepoFile && (
+                    <button
+                      type="button"
+                      onClick={props.onRestoreActiveDriveChat}
+                      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-700"
+                    >
+                      Pulihkan Chat {props.activeDriveRepoFile.repoFullName}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => props.onOpenSettingsTab('context')}
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-indigo-950"
+                  >
+                    Kelola File Drive
+                  </button>
+                </div>
+              ) : (
+                <GoogleSignInButton
+                  onClick={props.onSignInDrive}
+                  isSigningIn={props.isSigningInDrive}
+                />
+              )}
             </div>
           </div>
         ) : (

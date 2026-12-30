@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
+  Cloud,
   Copy,
+  Download,
   DownloadCloud,
   ExternalLink,
+  FileJson,
   GitBranch,
   GitCommitHorizontal,
   KeyRound,
@@ -13,6 +16,8 @@ import {
   RotateCcw,
   Sparkles,
   UploadCloud,
+  UserPlus,
+  X,
 } from 'lucide-react';
 import type {
   ConnectedRepoState,
@@ -20,6 +25,7 @@ import type {
   GitHubBranch,
   GitHubCommit,
   GitHubRepo,
+  GitHubSavedAccount,
   GitHubUser,
   OpenRouterConfig,
 } from '../../types';
@@ -27,6 +33,7 @@ import type {
 interface GitHubSyncTabProps {
   githubUser: GitHubUser | null;
   githubAuthMode: 'oauth' | 'pat' | null;
+  githubAccounts: GitHubSavedAccount[];
   oauthConfigured: boolean;
   oauthCallbackUrl: string;
   isOAuthConnecting: boolean;
@@ -47,6 +54,8 @@ interface GitHubSyncTabProps {
   configuredSecrets: string[];
   onStartGitHubOAuth: () => void;
   onConnectGitHub: (token: string) => Promise<void>;
+  onSwitchGitHubAccount: (login: string) => Promise<void>;
+  onRemoveGitHubAccount: (login: string) => Promise<void>;
   onDisconnectGitHub: () => void;
   onSelectRepo: (fullName: string) => void;
   onSelectBranch: (branch: string) => void;
@@ -60,11 +69,19 @@ interface GitHubSyncTabProps {
   onSelectDiffFile: (path: string) => void;
   onRevertFile: (path: string) => void;
   onCloseModal: () => void;
+  driveConnected: boolean;
+  driveHasActiveRepoFile: boolean;
+  isSyncingDrive: boolean;
+  autoSaveDrive: boolean;
+  onOpenDriveSettings: () => void;
+  onSaveChatToDrive: () => void;
+  onLoadChatFromDrive: () => void;
 }
 
 export function GitHubSyncTab({
   githubUser,
   githubAuthMode,
+  githubAccounts,
   oauthConfigured,
   oauthCallbackUrl,
   isOAuthConnecting,
@@ -85,6 +102,8 @@ export function GitHubSyncTab({
   configuredSecrets,
   onStartGitHubOAuth,
   onConnectGitHub,
+  onSwitchGitHubAccount,
+  onRemoveGitHubAccount,
   onDisconnectGitHub,
   onSelectRepo,
   onSelectBranch,
@@ -98,9 +117,17 @@ export function GitHubSyncTab({
   onSelectDiffFile,
   onRevertFile,
   onCloseModal,
+  driveConnected,
+  driveHasActiveRepoFile,
+  isSyncingDrive,
+  autoSaveDrive,
+  onOpenDriveSettings,
+  onSaveChatToDrive,
+  onLoadChatFromDrive,
 }: GitHubSyncTabProps) {
   const [tokenInput, setTokenInput] = useState('');
   const [showToken, setShowToken] = useState(false);
+  const [showAddAccount, setShowAddAccount] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
   const [repoSearch, setRepoSearch] = useState('');
 
@@ -123,6 +150,7 @@ export function GitHubSyncTab({
     if (!tokenInput.trim()) return;
     await onConnectGitHub(tokenInput.trim());
     setTokenInput('');
+    setShowAddAccount(false);
   };
 
   return (
@@ -288,33 +316,183 @@ export function GitHubSyncTab({
         </div>
       ) : (
         <>
-          {/* Profil GitHub */}
-          <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-800">
-            <div className="flex min-w-0 items-center gap-3">
-              <img
-                src={githubUser.avatarUrl}
-                alt={githubUser.login}
-                referrerPolicy="no-referrer"
-                className="h-9 w-9 shrink-0 rounded-full border border-slate-200 object-cover dark:border-slate-700"
-              />
-              <div className="min-w-0">
-                <div className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-white">
-                  {githubUser.name}
-                </div>
-                <div className="flex items-center gap-1.5 truncate text-[12px] text-slate-500 dark:text-slate-400">
-                  <span className="font-mono">@{githubUser.login}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{githubAuthMode === 'oauth' ? 'GitHub OAuth' : 'Token Manual'}</span>
+          {/* Profil GitHub & Pengalih Multi-Akun */}
+          <div className="space-y-3 border-b border-slate-200 pb-4 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <img
+                  src={githubUser.avatarUrl}
+                  alt={githubUser.login}
+                  referrerPolicy="no-referrer"
+                  className="h-9 w-9 shrink-0 rounded-full border border-slate-200 object-cover dark:border-slate-700"
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-white">
+                    {githubUser.name}
+                  </div>
+                  <div className="flex items-center gap-1.5 truncate text-[12px] text-slate-500 dark:text-slate-400">
+                    <span className="font-mono">@{githubUser.login}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{githubAuthMode === 'oauth' ? 'GitHub OAuth' : 'Token PAT'}</span>
+                  </div>
                 </div>
               </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddAccount((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[12px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-200 dark:hover:border-indigo-500"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {showAddAccount ? 'Tutup Form' : '+ Tambah Akun'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onDisconnectGitHub}
+                  title="Putuskan semua akun GitHub dari sesi ini"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-rose-700 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  {githubAccounts.length > 1 ? 'Putuskan Semua' : 'Putuskan'}
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={onDisconnectGitHub}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-rose-700 dark:hover:bg-rose-950 dark:hover:text-rose-300"
-            >
-              <LogOut className="h-3.5 w-3.5" /> Putuskan
-            </button>
+
+            {/* Pengalih Multi-Akun Sekali Klik */}
+            {githubAccounts.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                  Akun Terhubung ({githubAccounts.length}) — klik akun untuk langsung beralih:
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {githubAccounts.map((acc) => {
+                    const isActive =
+                      acc.login.toLowerCase() === githubUser.login.toLowerCase();
+                    return (
+                      <div
+                        key={acc.login}
+                        className={`inline-flex items-center gap-1.5 rounded-xl border p-1 pr-1.5 text-[12px] transition-colors ${
+                          isActive
+                            ? 'border-indigo-600 bg-indigo-50 text-indigo-900 dark:border-indigo-500 dark:bg-indigo-950 dark:text-indigo-100'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-indigo-500'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={isLoadingGh || isActive}
+                          onClick={() => void onSwitchGitHubAccount(acc.login)}
+                          className="flex items-center gap-2 rounded-lg px-1.5 py-0.5 text-left disabled:cursor-default"
+                        >
+                          {acc.avatarUrl ? (
+                            <img
+                              src={acc.avatarUrl}
+                              alt={acc.login}
+                              referrerPolicy="no-referrer"
+                              className="h-5 w-5 rounded-full object-cover"
+                            />
+                          ) : (
+                            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-200 font-mono text-[10px] font-semibold dark:bg-slate-800">
+                              {acc.login.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="font-mono font-medium">@{acc.login}</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              acc.authMode === 'oauth'
+                                ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-200'
+                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {acc.authMode === 'oauth' ? 'OAuth' : 'PAT'}
+                          </span>
+                          {isActive && (
+                            <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLoadingGh}
+                          onClick={() => void onRemoveGitHubAccount(acc.login)}
+                          title={`Hapus akun @${acc.login}`}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-md text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Form Tambah Akun GitHub Lain (OAuth & PAT) */}
+            {showAddAccount && (
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/70">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-slate-900 dark:text-white">
+                      Tambahkan Akun GitHub Lain ke Pengalih Cepat
+                    </div>
+                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                      Jika via OAuth masih otomatis masuk ke akun yang sama, keluar dulu di{' '}
+                      <a
+                        href="https://github.com/logout"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-indigo-600 underline dark:text-indigo-400"
+                      >
+                        github.com
+                      </a>{' '}
+                      atau tambahkan lewat Token PAT di bawah.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onStartGitHubOAuth}
+                    disabled={isOAuthConnecting || !oauthConfigured}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500"
+                  >
+                    {isOAuthConnecting ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <GitBranch className="h-3.5 w-3.5" />
+                    )}
+                    {isOAuthConnecting ? 'Menghubungkan...' : 'Login OAuth Akun Lain'}
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleConnectSubmit}
+                  className="flex flex-col gap-2 border-t border-slate-200 pt-3 sm:flex-row sm:items-center dark:border-slate-800"
+                >
+                  <div className="relative flex-1">
+                    <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type={showToken ? 'text' : 'password'}
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                      placeholder="Tempel PAT akun lain (ghp_... atau github_pat_...)"
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-12 font-mono text-[12px] text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-indigo-200"
+                    >
+                      {showToken ? 'Tutup' : 'Lihat'}
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!tokenInput.trim() || isLoadingGh}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:border-indigo-500 dark:hover:bg-indigo-950"
+                  >
+                    {isLoadingGh ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : null}
+                    Tambah via PAT
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
 
           {/* Repo & Branch */}
@@ -434,16 +612,71 @@ export function GitHubSyncTab({
                       </p>
                     ) : (
                       connectedRepo && (
-                        <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                          Snapshot lokal:{' '}
-                          <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                            {connectedRepo.commitSha.slice(0, 7)}
-                          </span>
-                          {remoteAhead && (
-                            <span className="ml-2 font-medium text-amber-600 dark:text-amber-400">
-                              · Remote lebih baru ({connectedRepo.remoteHeadSha?.slice(0, 7)})
+                        <div className="space-y-2">
+                          <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                            Snapshot lokal:{' '}
+                            <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                              {connectedRepo.commitSha.slice(0, 7)}
                             </span>
-                          )}
+                            {remoteAhead && (
+                              <span className="ml-2 font-medium text-amber-600 dark:text-amber-400">
+                                · Remote lebih baru ({connectedRepo.remoteHeadSha?.slice(0, 7)})
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11.5px] dark:border-slate-800 dark:bg-slate-900">
+                            <div className="flex min-w-0 items-center gap-2 text-slate-600 dark:text-slate-300">
+                              {driveConnected ? (
+                                <FileJson className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                              ) : (
+                                <Cloud className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              )}
+                              <span className="truncate">
+                                {driveConnected
+                                  ? autoSaveDrive
+                                    ? 'Chat JSON Google Drive: Auto-Save aktif'
+                                    : driveHasActiveRepoFile
+                                    ? 'Chat JSON tersedia di Google Drive'
+                                    : 'Google Drive terhubung (belum tersimpan)'
+                                  : 'Riwayat chat JSON Google Drive belum terhubung'}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {driveConnected ? (
+                                <>
+                                  {driveHasActiveRepoFile && (
+                                    <button
+                                      type="button"
+                                      onClick={onLoadChatFromDrive}
+                                      disabled={isSyncingDrive}
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-indigo-950"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      Muat Chat
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={onSaveChatToDrive}
+                                    disabled={isSyncingDrive}
+                                    className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                                  >
+                                    <UploadCloud className="h-3 w-3" />
+                                    Simpan Chat
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={onOpenDriveSettings}
+                                  className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-300"
+                                >
+                                  Hubungkan Drive
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       )
                     )}

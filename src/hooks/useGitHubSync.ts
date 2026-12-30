@@ -9,6 +9,7 @@ import type {
   GitHubBranch,
   GitHubCommit,
   GitHubRepo,
+  GitHubSavedAccount,
   GitHubUser,
   OpenRouterConfig,
   WorkspaceFile,
@@ -20,11 +21,15 @@ import {
   ghGetOAuthUrl,
   ghGetStatus,
   ghGetUser,
+  ghListAccounts,
   ghListBranches,
   ghListRepos,
   ghLogoutOAuth,
   ghPullRepo,
   ghPushRepo,
+  ghRemoveAccount,
+  ghSavePatAccount,
+  ghSwitchAccount,
   sendOpenRouterPayload,
 } from '../lib/api';
 import type { PushToastFn } from './useToasts';
@@ -56,6 +61,8 @@ export function useGitHubSync({
 }: UseGitHubSyncOptions) {
   const [githubToken, setGithubToken] = useState('');
   const [githubAuthMode, setGithubAuthMode] = useState<'oauth' | 'pat' | null>(null);
+  const [githubAccounts, setGithubAccounts] = useState<GitHubSavedAccount[]>([]);
+  const patTokensRef = useRef<Record<string, string>>({});
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [oauthCallbackUrl, setOauthCallbackUrl] = useState(
     () => `${window.location.origin}/auth/callback`
@@ -79,7 +86,8 @@ export function useGitHubSync({
   const [newRepoModalOpen, setNewRepoModalOpen] = useState(false);
   const [newBranchModalOpen, setNewBranchModalOpen] = useState(false);
 
-  const isGitHubAuthed = githubAuthMode === 'oauth' || Boolean(githubToken);
+  const isGitHubAuthed =
+    githubAuthMode === 'oauth' || Boolean(githubToken) || Boolean(githubUser);
 
   const stopOAuthPolling = useCallback((): void => {
     if (pollTimerRef.current !== null) {
@@ -88,15 +96,39 @@ export function useGitHubSync({
     }
   }, []);
 
+  const resetSelectedRepoContext = useCallback((): void => {
+    setSelectedRepoFullName('');
+    setBranches([]);
+    setConnectedRepo(null);
+    setRecentCommits([]);
+  }, []);
+
   const loadOAuthSessionAccount = useCallback(
     async (silent = false): Promise<void> => {
       setIsLoadingGh(true);
       try {
-        const user = await ghGetUser('');
-        const repoList = await ghListRepos('');
-        setGithubToken('');
-        setGithubAuthMode('oauth');
-        setGithubUser(user);
+        const [{ accounts, activeLogin }, user, repoList] = await Promise.all([
+          ghListAccounts(),
+          ghGetUser(''),
+          ghListRepos(''),
+        ]);
+        const activeMeta = accounts.find(
+          (a) =>
+            a.login.toLowerCase() === (activeLogin || user.login).toLowerCase()
+        );
+        const mode = activeMeta?.authMode || 'oauth';
+        const patFallback =
+          mode === 'pat' ? patTokensRef.current[user.login.toLowerCase()] || '' : '';
+
+        setGithubToken(patFallback);
+        setGithubAuthMode(mode);
+        setGithubAccounts(accounts);
+        setGithubUser((prev) => {
+          if (prev && prev.login.toLowerCase() !== user.login.toLowerCase()) {
+            resetSelectedRepoContext();
+          }
+          return user;
+        });
         setRepos(repoList);
         if (!silent) {
           pushToast({
@@ -117,10 +149,10 @@ export function useGitHubSync({
         setIsLoadingGh(false);
       }
     },
-    [pushToast]
+    [pushToast, resetSelectedRepoContext]
   );
 
-  // Cek status GitHub OAuth setelah user login ke aplikasi
+  // Cek status GitHub OAuth & daftar akun tersimpan setelah user login ke aplikasi
   useEffect(() => {
     if (!appAuthenticated) return;
     let active = true;
@@ -130,6 +162,9 @@ export function useGitHubSync({
         setOauthConfigured(status.configured);
         if (status.callbackUrl) {
           setOauthCallbackUrl(status.callbackUrl);
+        }
+        if (status.accounts && status.accounts.length > 0) {
+          setGithubAccounts(status.accounts);
         }
         if (status.connected) {
           void loadOAuthSessionAccount(true);
@@ -215,16 +250,34 @@ export function useGitHubSync({
   const handleConnectGitHub = async (token: string): Promise<void> => {
     setIsLoadingGh(true);
     try {
-      const user = await ghGetUser(token);
+      const saved = await ghSavePatAccount(token);
+      const user: GitHubUser = saved.account || (await ghGetUser(token));
+      patTokensRef.current[user.login.toLowerCase()] = token;
       const repoList = await ghListRepos(token);
+
+      if (githubUser && githubUser.login.toLowerCase() !== user.login.toLowerCase()) {
+        resetSelectedRepoContext();
+      }
       setGithubToken(token);
       setGithubAuthMode('pat');
       setGithubUser(user);
+      setGithubAccounts((prev) => {
+        if (saved.accounts.length > 0) return saved.accounts;
+        const entry: GitHubSavedAccount = {
+          ...user,
+          authMode: 'pat',
+          addedAt: Date.now(),
+        };
+        const withoutOld = prev.filter(
+          (a) => a.login.toLowerCase() !== user.login.toLowerCase()
+        );
+        return [...withoutOld, entry];
+      });
       setRepos(repoList);
       pushToast({
         type: 'success',
         title: `Terhubung ke GitHub sebagai @${user.login}`,
-        detail: `${repoList.length} repositori siap di-pull (Token Manual).`,
+        detail: `${repoList.length} repositori siap di-pull (Token PAT).`,
       });
     } catch (err) {
       pushToast({
@@ -237,23 +290,134 @@ export function useGitHubSync({
     }
   };
 
-  const handleDisconnectGitHub = async (): Promise<void> => {
-    if (githubAuthMode === 'oauth') {
+  const handleSwitchGitHubAccount = async (login: string): Promise<void> => {
+    if (isLoadingGh) return;
+    if (githubUser && githubUser.login.toLowerCase() === login.toLowerCase()) return;
+
+    setIsLoadingGh(true);
+    try {
+      const patMem = patTokensRef.current[login.toLowerCase()];
+      let switchedAccount: GitHubSavedAccount | null = null;
+      let nextAccounts = githubAccounts;
+
       try {
-        await ghLogoutOAuth();
-      } catch {
-        // Abaikan error logout jaringan
+        const res = await ghSwitchAccount(login);
+        switchedAccount = res.account;
+        if (res.accounts.length > 0) nextAccounts = res.accounts;
+      } catch (err) {
+        if (!patMem) {
+          throw err;
+        }
       }
+
+      const mode = switchedAccount?.authMode || (patMem ? 'pat' : 'oauth');
+      const tokenForReq = mode === 'pat' ? patMem || '' : '';
+      const [user, repoList] = await Promise.all([
+        ghGetUser(tokenForReq),
+        ghListRepos(tokenForReq),
+      ]);
+
+      resetSelectedRepoContext();
+      setGithubToken(tokenForReq);
+      setGithubAuthMode(mode);
+      setGithubUser(user);
+      setGithubAccounts(nextAccounts);
+      setRepos(repoList);
+
+      pushToast({
+        type: 'success',
+        title: `Beralih ke akun @${user.login}`,
+        detail: `${repoList.length} repositori dimuat (${mode === 'oauth' ? 'OAuth' : 'Token PAT'}).`,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: `Gagal beralih ke @${login}`,
+        detail: err instanceof Error ? err.message : 'Silakan login ulang.',
+      });
+    } finally {
+      setIsLoadingGh(false);
     }
+  };
+
+  const handleRemoveGitHubAccount = async (login: string): Promise<void> => {
+    delete patTokensRef.current[login.toLowerCase()];
+    setIsLoadingGh(true);
+    try {
+      let remaining = githubAccounts.filter(
+        (a) => a.login.toLowerCase() !== login.toLowerCase()
+      );
+      let nextActive: string | null = remaining[0]?.login || null;
+
+      try {
+        const res = await ghRemoveAccount(login);
+        remaining = res.accounts;
+        nextActive = res.activeLogin;
+      } catch {
+        // Fallback jika hanya ada di memori lokal PAT
+      }
+
+      setGithubAccounts(remaining);
+
+      if (remaining.length === 0 || !nextActive) {
+        setGithubToken('');
+        setGithubAuthMode(null);
+        setGithubUser(null);
+        setRepos([]);
+        resetSelectedRepoContext();
+        pushToast({ type: 'info', title: `Akun @${login} diputuskan` });
+        return;
+      }
+
+      if (githubUser && githubUser.login.toLowerCase() === login.toLowerCase()) {
+        const nextMeta = remaining.find(
+          (a) => a.login.toLowerCase() === nextActive!.toLowerCase()
+        );
+        const mode = nextMeta?.authMode || 'oauth';
+        const tokenForReq =
+          mode === 'pat' ? patTokensRef.current[nextActive.toLowerCase()] || '' : '';
+        const [user, repoList] = await Promise.all([
+          ghGetUser(tokenForReq),
+          ghListRepos(tokenForReq),
+        ]);
+        resetSelectedRepoContext();
+        setGithubToken(tokenForReq);
+        setGithubAuthMode(mode);
+        setGithubUser(user);
+        setRepos(repoList);
+        pushToast({
+          type: 'info',
+          title: `Akun @${login} dihapus`,
+          detail: `Akun aktif beralih ke @${user.login}.`,
+        });
+      } else {
+        pushToast({ type: 'info', title: `Akun @${login} dihapus dari daftar` });
+      }
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: `Gagal menghapus akun @${login}`,
+        detail: err instanceof Error ? err.message : '',
+      });
+    } finally {
+      setIsLoadingGh(false);
+    }
+  };
+
+  const handleDisconnectGitHub = async (): Promise<void> => {
+    try {
+      await ghLogoutOAuth();
+    } catch {
+      // Abaikan error logout jaringan
+    }
+    patTokensRef.current = {};
     setGithubToken('');
     setGithubAuthMode(null);
+    setGithubAccounts([]);
     setGithubUser(null);
     setRepos([]);
-    setSelectedRepoFullName('');
-    setBranches([]);
-    setConnectedRepo(null);
-    setRecentCommits([]);
-    pushToast({ type: 'info', title: 'Koneksi GitHub diputus' });
+    resetSelectedRepoContext();
+    pushToast({ type: 'info', title: 'Semua koneksi GitHub diputus' });
   };
 
   const handleRefreshRepos = async (): Promise<void> => {
@@ -570,6 +734,7 @@ export function useGitHubSync({
 
   return {
     githubAuthMode,
+    githubAccounts,
     oauthConfigured,
     oauthCallbackUrl,
     isOAuthConnecting,
@@ -592,6 +757,8 @@ export function useGitHubSync({
     setNewBranchModalOpen,
     handleStartGitHubOAuth,
     handleConnectGitHub,
+    handleSwitchGitHubAccount,
+    handleRemoveGitHubAccount,
     handleDisconnectGitHub,
     handleRefreshRepos,
     handleSelectRepo,
