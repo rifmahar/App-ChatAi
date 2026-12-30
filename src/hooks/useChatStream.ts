@@ -412,10 +412,11 @@ export function useChatStream({
           if (pathsToAdd.length === 0) {
             // Limit tercapai, tidak bisa menambah file baru. Paksa model menjawab.
             finalResult = result;
+            const approxTokensLimit = Math.ceil(currentTotalChars / 4);
             pushToast({
               type: 'info',
               title: 'Batas Sandbox Tercapai',
-              detail: `Konteks file mencapai ~${(currentTotalChars / 1000).toFixed(0)}k karakter. Pemuatan file dihentikan.`,
+              detail: `Konteks file mencapai ~${approxTokensLimit} token. Pemuatan file dihentikan.`,
             });
             break;
           }
@@ -428,10 +429,11 @@ export function useChatStream({
           }
           
           const totalChars = currentTotalChars + addedChars;
+          const approxTokens = Math.ceil(totalChars / 4);
           pushToast({
             type: 'info',
             title: 'Sandbox Membaca File',
-            detail: `${pathsToAdd.length} file dimuat. Total konteks: ~${(totalChars / 1000).toFixed(1)}k karakter.`,
+            detail: `${pathsToAdd.length} file dimuat. Total ~${approxTokens} token.`,
           });
 
           currentPromptText = `${text}\n\n[Sistem Sandbox: Isi file yang Anda minta (${pathsToAdd.join(', ')}) telah dimuat ke bagian "Isi file terlampir" di atas. Lanjutkan menjawab permintaan pengguna secara lengkap tanpa mengulangi tag <read_file> untuk file yang sama.]`;
