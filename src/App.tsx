@@ -104,6 +104,60 @@ export default function App() {
     setSettingsOpen(false);
   }, []);
 
+  // Stabilkan callback agar komponen anak (ChatPanel, EditorAndDiffPanel, dll) tidak re-render tidak perlu
+  const handleAttachAllFiles = useCallback(() => {
+    workspace.handleAttachAllFiles(provState.config, chat.messages, chat.chatInput);
+  }, [workspace.handleAttachAllFiles, provState.config, chat.messages, chat.chatInput]);
+
+  const handleActivateLightweightSandbox = useCallback(() => {
+    workspace.handleActivateLightweightSandbox(() =>
+      provState.setConfig((prev) => ({
+        ...prev,
+        autoIncludeWorkspaceContext: true,
+        sandboxIndexMode: true,
+      }))
+    );
+  }, [workspace.handleActivateLightweightSandbox, provState.setConfig]);
+
+  const handleApplyPreviewEdit = useCallback(
+    (edit: Parameters<typeof workspace.applyEditToWorkspace>[0]) => {
+      const res = workspace.applyEditToWorkspace(edit);
+      if (!res.ok) {
+        pushToast({
+          type: 'error',
+          title: `Gagal menerapkan ke ${edit.path}`,
+          detail: res.error || 'Blok patch tidak cocok dengan isi file.',
+        });
+        return;
+      }
+      workspace.setPreviewEdit(null);
+      pushToast({
+        type: res.failedPatches ? 'info' : 'success',
+        title: res.failedPatches
+          ? `Sebagian patch diterapkan ke ${edit.path}`
+          : `Perubahan diterapkan ke ${edit.path}`,
+        detail: res.failedPatches
+          ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok.`
+          : undefined,
+      });
+    },
+    [workspace.applyEditToWorkspace, workspace.setPreviewEdit, pushToast]
+  );
+
+  const handleSnapshotMemory = useCallback(() => {
+    const summary = generateSessionMemorySummary(chat.messages, workspace.files);
+    if (!summary) return;
+    provState.setConfig((prev) => {
+      const existing = (prev.projectMemory || '').trim();
+      const merged = existing ? `${existing}\n${summary}` : summary;
+      return { ...prev, projectMemory: merged.slice(-4000) };
+    });
+    pushToast({
+      type: 'success',
+      title: 'Ringkasan chat disimpan ke Memori Proyek',
+    });
+  }, [chat.messages, workspace.files, provState.setConfig, pushToast]);
+
   const github = useGitHubSync({
     appAuthenticated: auth.appAuthenticated,
     config: provState.config,
@@ -233,13 +287,7 @@ export default function App() {
                 attachedPaths={workspace.attachedPaths}
                 onSelectFile={workspace.handleSelectFile}
                 onToggleAttach={workspace.handleToggleAttach}
-                onAttachAllFiles={() =>
-                  workspace.handleAttachAllFiles(
-                    provState.config,
-                    chat.messages,
-                    chat.chatInput
-                  )
-                }
+                onAttachAllFiles={handleAttachAllFiles}
                 onClearAttachedFiles={workspace.handleClearAttachedFiles}
                 onCreateFile={workspace.handleCreateFile}
                 onDeleteFile={workspace.handleDeleteFile}
@@ -276,15 +324,7 @@ export default function App() {
           attachedPaths={workspace.attachedPaths}
           onToggleAttach={workspace.handleToggleAttach}
           onClearAttachedFiles={workspace.handleClearAttachedFiles}
-          onActivateLightweightSandbox={() =>
-            workspace.handleActivateLightweightSandbox(() =>
-              provState.setConfig((prev) => ({
-                ...prev,
-                autoIncludeWorkspaceContext: true,
-                sandboxIndexMode: true,
-              }))
-            )
-          }
+          onActivateLightweightSandbox={handleActivateLightweightSandbox}
           onSelectModel={(modelId) => provState.handleUpdateConfig({ model: modelId })}
           onOpenFilesDrawer={() => setSidebarOpen(true)}
           onOpenSettingsTab={openSettings}
@@ -316,27 +356,7 @@ export default function App() {
                 activeFile={workspace.activeFile}
                 previewEdit={workspace.previewEdit}
                 onClearPreviewEdit={() => workspace.setPreviewEdit(null)}
-                onApplyPreviewEdit={(edit) => {
-                  const res = workspace.applyEditToWorkspace(edit);
-                  if (!res.ok) {
-                    pushToast({
-                      type: 'error',
-                      title: `Gagal menerapkan ke ${edit.path}`,
-                      detail: res.error || 'Blok patch tidak cocok dengan isi file.',
-                    });
-                    return;
-                  }
-                  workspace.setPreviewEdit(null);
-                  pushToast({
-                    type: res.failedPatches ? 'info' : 'success',
-                    title: res.failedPatches
-                      ? `Sebagian patch diterapkan ke ${edit.path}`
-                      : `Perubahan diterapkan ke ${edit.path}`,
-                    detail: res.failedPatches
-                      ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok.`
-                      : undefined,
-                  });
-                }}
+                onApplyPreviewEdit={handleApplyPreviewEdit}
                 isAttached={
                   workspace.activeFilePath
                     ? workspace.attachedPaths.includes(workspace.activeFilePath)
@@ -402,22 +422,8 @@ export default function App() {
         totalWorkspaceFiles={workspace.totalWorkspaceFiles}
         attachedFileCount={workspace.attachedPaths.length}
         canSnapshotMemory={chat.messages.some((m) => m.role === 'user')}
-        onSnapshotMemory={() => {
-          const summary = generateSessionMemorySummary(chat.messages, workspace.files);
-          if (!summary) return;
-          provState.setConfig((prev) => {
-            const existing = (prev.projectMemory || '').trim();
-            const merged = existing ? `${existing}\n${summary}` : summary;
-            return { ...prev, projectMemory: merged.slice(-4000) };
-          });
-          pushToast({
-            type: 'success',
-            title: 'Ringkasan chat disimpan ke Memori Proyek',
-          });
-        }}
-        onAttachAllFiles={() =>
-          workspace.handleAttachAllFiles(provState.config, chat.messages, chat.chatInput)
-        }
+        onSnapshotMemory={handleSnapshotMemory}
+        onAttachAllFiles={handleAttachAllFiles}
         onClearAttachedFiles={workspace.handleClearAttachedFiles}
         githubUser={github.githubUser}
         githubAuthMode={github.githubAuthMode}
