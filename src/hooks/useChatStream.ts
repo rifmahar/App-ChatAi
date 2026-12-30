@@ -78,6 +78,9 @@ export function useChatStream({
   const [chatInput, setChatInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  // Guard berbasis ref: mencegah pengiriman ganda (mis. Enter + klik, atau retry
+  // beruntun) pada tick yang sama, sebelum state `isStreaming` sempat di-commit.
+  const isStreamingRef = useRef(false);
 
   const commitMemoryNotesFromContent = (rawContent: string): {
     cleanContent: string;
@@ -294,7 +297,7 @@ export function useChatStream({
     overrideAttachedPaths?: string[]
   ): Promise<void> => {
     const text = (overrideText ?? chatInput).trim();
-    if (!text || isStreaming) return;
+    if (!text || isStreamingRef.current) return;
 
     if (!activeConfigHasAuth) {
       openSettings('openrouter');
@@ -348,6 +351,7 @@ export function useChatStream({
       setChatInput('');
     }
     setIsStreaming(true);
+    isStreamingRef.current = true;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -418,7 +422,10 @@ export function useChatStream({
           for (const p of limitedPaths) {
             const fileContent = files.find((f) => f.path === p)?.content ?? '';
             if (currentTotalChars + addedChars + fileContent.length > SANDBOX_MAX_CHARS) {
-              break; // Lewati file ini agar tidak melebihi budget
+              // Lewati hanya file yang terlalu besar; file lebih kecil setelahnya
+              // tetap bisa dimuat (sebelumnya `break` menghentikan seluruh loop,
+              // padahal komentar mengatakan "lewati").
+              continue;
             }
             pathsToAdd.push(p);
             addedChars += fileContent.length;
@@ -468,12 +475,13 @@ export function useChatStream({
       handleStreamCatch(err, assistantId, {});
     } finally {
       abortRef.current = null;
+      isStreamingRef.current = false;
       setIsStreaming(false);
     }
   };
 
   const handleContinueMessage = async (targetMessageId: string): Promise<void> => {
-    if (isStreaming) return;
+    if (isStreamingRef.current) return;
     const targetIdx = messages.findIndex((m) => m.id === targetMessageId);
     if (targetIdx === -1) return;
 
@@ -528,6 +536,7 @@ export function useChatStream({
       )
     );
     setIsStreaming(true);
+    isStreamingRef.current = true;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -552,6 +561,7 @@ export function useChatStream({
       });
     } finally {
       abortRef.current = null;
+      isStreamingRef.current = false;
       setIsStreaming(false);
     }
   };
@@ -561,7 +571,7 @@ export function useChatStream({
   };
 
   const handleRetryMessage = (errorMessageId: string): void => {
-    if (isStreaming) return;
+    if (isStreamingRef.current) return;
     const errIdx = messages.findIndex((m) => m.id === errorMessageId);
     if (errIdx === -1) return;
 
@@ -623,6 +633,7 @@ export function useChatStream({
 
   const handleApplyAllEdits = (messageId: string, edits: ProposedFileEdit[]): void => {
     const pending = edits.filter((e) => !e.applied);
+    if (pending.length === 0) return; // Tidak ada yang perlu diterapkan; hindari toast "0 file berhasil".
     const appliedIds = new Set<string>();
     const failedPaths: string[] = [];
 

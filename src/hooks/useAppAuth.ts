@@ -38,6 +38,7 @@ export function useAppAuth({ pushToast, onLoggedOut }: UseAppAuthOptions) {
   useEffect(() => {
     onAppAuthRequired(() => {
       setAppAuthenticated(false);
+      setAppUser(null);
       setAppAuthError('Sesi login telah berakhir. Silakan masuk kembali.');
     });
     return () => onAppAuthRequired(null);
@@ -124,7 +125,12 @@ export function useAppAuth({ pushToast, onLoggedOut }: UseAppAuthOptions) {
   );
 
   const handleAppLogout = useCallback(async (): Promise<void> => {
-    await appAuthLogout();
+    try {
+      await appAuthLogout();
+    } catch {
+      // Jika pemanggilan logout ke server gagal (mis. jaringan terputus),
+      // tetap lakukan pembersihan sesi lokal agar UI tidak terjebak dalam status login.
+    }
     onLoggedOut?.();
     setAppAuthenticated(false);
     setAppUser(null);

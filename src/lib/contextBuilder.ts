@@ -218,38 +218,49 @@ export function generateSessionMemorySummary(
   return lines.join('\n');
 }
 
-export function computeContextUsage(
+interface ResolvedContextPlan {
+  systemPromptFull: string;
+  included: ChatMessage[];
+  omitted: ChatMessage[];
+  usage: ContextUsageInfo;
+}
+
+/**
+ * Perhitungan rencana konteks terpadu — satu-satunya tempat budget token,
+ * pemilihan riwayat, dan system prompt final dihitung. Dipakai bersama oleh
+ * computeContextUsage (pratinjau UI) dan buildOpenRouterPayload (payload asli)
+ * sehingga estimasi di UI selalu identik dengan yang benar-benar dikirim.
+ */
+function resolveContextPlan(
   config: OpenRouterConfig,
   history: ChatMessage[],
-  draftUserMessage: string,
+  latestUserMessage: string,
   workspaceFiles: WorkspaceFile[],
   attachedPaths: string[]
-): ContextUsageInfo {
+): ResolvedContextPlan {
   const memoryLevel = normalizeMemoryLevel(config.contextMemoryLevel);
   const maxContextTokens = Math.max(4_096, Math.min(1_000_000, config.maxContextTokens || 1_000_000));
   const sandboxEnabled = config.sandboxIndexMode !== false;
-  const systemPromptFull = buildSystemPromptWithInstructions(
+
+  const systemPromptBase = buildSystemPromptWithInstructions(
     config.systemPrompt,
     sandboxEnabled,
     memoryLevel
   );
-  const systemTokens = estimateTokens(systemPromptFull) + 8;
-
-  const baseMemoryBlock = buildContextMemoryBlock(config, workspaceFiles, []);
-  const baseMemoryTokens = baseMemoryBlock ? estimateTokens(baseMemoryBlock) + 6 : 0;
-
   const indexText =
     config.autoIncludeWorkspaceContext && sandboxEnabled
       ? buildWorkspaceTreeIndex(workspaceFiles, attachedPaths)
       : '';
-  const indexTokens = indexText ? estimateTokens(indexText) + 8 : 0;
-
-  const contextText = config.autoIncludeWorkspaceContext
+  const filesContextText = config.autoIncludeWorkspaceContext
     ? buildWorkspaceContextText(workspaceFiles, attachedPaths)
     : '';
-  const filesTokens = contextText ? estimateTokens(contextText) + 12 : 0;
-  const draftTokens = draftUserMessage.trim() ? estimateTokens(draftUserMessage) + 6 : 0;
 
+  const systemTokens = estimateTokens(systemPromptBase) + 8;
+  const baseMemoryBlock = buildContextMemoryBlock(config, workspaceFiles, []);
+  const baseMemoryTokens = baseMemoryBlock ? estimateTokens(baseMemoryBlock) + 6 : 0;
+  const indexTokens = indexText ? estimateTokens(indexText) + 8 : 0;
+  const filesTokens = filesContextText ? estimateTokens(filesContextText) + 12 : 0;
+  const draftTokens = latestUserMessage.trim() ? estimateTokens(latestUserMessage) + 6 : 0;
   const reservedOutput = Math.min(config.maxTokens || 16384, Math.floor(maxContextTokens * 0.2));
   const historyBudget = Math.max(
     0,
@@ -262,21 +273,19 @@ export function computeContextUsage(
       draftTokens
   );
 
-  const validCount = history.filter(
-    (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && m.content.trim()
-  ).length;
-
   const maxMsgs = memoryLevel === 1 ? 12 : undefined;
   const { included, omitted, omittedCount, usedTokens } = selectHistoryWithinBudget(
     history,
     historyBudget,
     maxMsgs
   );
+
   const fullMemoryBlock = buildContextMemoryBlock(config, workspaceFiles, omitted);
+  const systemPromptFull = `${systemPromptBase}${fullMemoryBlock}`;
   const memoryTokens = fullMemoryBlock ? estimateTokens(fullMemoryBlock) + 6 : 0;
   const totalTokens = systemTokens + memoryTokens + indexTokens + filesTokens + usedTokens + draftTokens;
 
-  return {
+  const usage: ContextUsageInfo = {
     systemTokens,
     memoryTokens,
     indexTokens,
@@ -287,10 +296,24 @@ export function computeContextUsage(
     maxContextTokens,
     memoryLevel,
     includedMessageCount: included.length,
-    totalMessageCount: validCount,
+    totalMessageCount: history.filter(
+      (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && m.content.trim()
+    ).length,
     omittedMessageCount: omittedCount,
     percentUsed: Math.min(100, (totalTokens / maxContextTokens) * 100),
   };
+
+  return { systemPromptFull, included, omitted, usage };
+}
+
+export function computeContextUsage(
+  config: OpenRouterConfig,
+  history: ChatMessage[],
+  draftUserMessage: string,
+  workspaceFiles: WorkspaceFile[],
+  attachedPaths: string[]
+): ContextUsageInfo {
+  return resolveContextPlan(config, history, draftUserMessage, workspaceFiles, attachedPaths).usage;
 }
 
 export function buildOpenRouterPayload(
@@ -318,14 +341,7 @@ export function buildOpenRouterPayload(
     }
   }
 
-  const memoryLevel = normalizeMemoryLevel(config.contextMemoryLevel);
-  const maxContextTokens = Math.max(4_096, Math.min(1_000_000, config.maxContextTokens || 1_000_000));
   const sandboxEnabled = config.sandboxIndexMode !== false;
-  const systemPromptBase = buildSystemPromptWithInstructions(
-    config.systemPrompt,
-    sandboxEnabled,
-    memoryLevel
-  );
   const indexText =
     config.autoIncludeWorkspaceContext && sandboxEnabled
       ? buildWorkspaceTreeIndex(workspaceFiles, attachedPaths)
@@ -343,36 +359,16 @@ export function buildOpenRouterPayload(
     ? `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${latestUserMessage}`
     : latestUserMessage;
 
-  const contextUsage = computeContextUsage(
+  // Rencana konteks (budget token, riwayat yang disertakan, dan system prompt final)
+  // dihitung sekali lewat resolveContextPlan — sebelumnya logika ini duplikat di
+  // computeContextUsage dan di sini, berisiko estimasi UI berbeda dari payload asli.
+  const { systemPromptFull, included, usage: contextUsage } = resolveContextPlan(
     config,
     history,
     latestUserMessage,
     workspaceFiles,
     attachedPaths
   );
-
-  const baseMemoryBlock = buildContextMemoryBlock(config, workspaceFiles, []);
-  const systemTokens = estimateTokens(systemPromptBase) + 8;
-  const baseMemoryTokens = baseMemoryBlock ? estimateTokens(baseMemoryBlock) + 6 : 0;
-  const indexTokens = indexText ? estimateTokens(indexText) + 8 : 0;
-  const filesTokens = filesContextText ? estimateTokens(filesContextText) + 12 : 0;
-  const draftTokens = latestUserMessage.trim() ? estimateTokens(latestUserMessage) + 6 : 0;
-  const reservedOutput = Math.min(config.maxTokens || 16384, Math.floor(maxContextTokens * 0.2));
-  const historyBudget = Math.max(
-    0,
-    maxContextTokens -
-      reservedOutput -
-      systemTokens -
-      baseMemoryTokens -
-      indexTokens -
-      filesTokens -
-      draftTokens
-  );
-
-  const maxMsgs = memoryLevel === 1 ? 12 : undefined;
-  const { included, omitted } = selectHistoryWithinBudget(history, historyBudget, maxMsgs);
-  const fullMemoryBlock = buildContextMemoryBlock(config, workspaceFiles, omitted);
-  const systemPromptFull = `${systemPromptBase}${fullMemoryBlock}`;
 
   if (config.mode === 'raw') {
     let rawObj: Record<string, unknown>;

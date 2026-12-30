@@ -150,7 +150,14 @@ export function useWorkspaceFiles({
 
     if (existingIdx !== -1) {
       const next = [...current];
-      next[existingIdx] = { ...next[existingIdx], content: '', deleted: false };
+      // File ini pernah dihapus secara soft (masih punya baseContent dari Git).
+      // Hidupkan kembali dengan isi aslinya — bukan string kosong — agar tidak
+      // muncul sebagai perubahan semu di Diff dan tidak menimpa repo saat push.
+      next[existingIdx] = {
+        ...next[existingIdx],
+        content: next[existingIdx].baseContent ?? '',
+        deleted: false,
+      };
       commitFiles(next);
     } else {
       commitFiles([...current, { path, content: '', baseContent: null }]);
