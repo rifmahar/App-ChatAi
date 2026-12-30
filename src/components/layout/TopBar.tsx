@@ -1,16 +1,16 @@
 /**
- * TopBar — bilah atas tunggal aplikasi bergaya ringkas OpenRouter/Gemini.
+ * TopBar — bilah atas tunggal bergaya ringkas OpenRouter/Gemini.
  *
- * Diekstrak dari App.tsx (Fase 1 modularisasi) agar tanggung jawab App turun ke
- * tingkat komposisi state, sementara presentasi bilah atas hidup di sini.
- * Komponen ini murni presentasional: tidak memanggil API maupun menyimpan state,
- * seluruh perubahan dikembalikan lewat callback props.
+ * Diekstrak dari App.tsx (Fase 1 modularisasi). Komponen ini murni presentasional:
+ * tidak memanggil API maupun menyimpan state lokal, seluruh perubahan dikembalikan
+ * ke App lewat callback props.
  *
  * Tiga zona:
- *   1. Toggle drawer file/GitHub + brand mark
- *   2. Model aktif & repo tersambung (tersembunyi di bawah breakpoint md)
- *   3. Drawer kode, tema, Pengaturan, dan Keluar
+ *   1. Toggle drawer File/GitHub + brand mark
+ *   2. Model aktif & repo tersambung (disembunyikan di bawah breakpoint md)
+ *   3. Drawer Kode, tema, Pengaturan, dan Keluar
  */
+import type { ReactElement } from 'react';
 import {
   ChevronDown,
   Code2,
@@ -70,7 +70,7 @@ export function TopBar({
   user,
   onOpenSettings,
   onLogout,
-}: TopBarProps): JSX.Element {
+}: TopBarProps): ReactElement {
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-950">
       {/* Zone 1: Toggle sidebar + Brand mark */}
