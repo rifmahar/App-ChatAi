@@ -501,6 +501,18 @@ export function useGitHubSync({
 
   const handlePull = async (): Promise<void> => {
     if (!isGitHubAuthed || !selectedRepoFullName || !selectedBranch) return;
+
+    // Guard: Pull akan menimpa seluruh workspace lokal dengan isi remote.
+    // Jika ada perubahan yang belum di-push, minta konfirmasi eksplisit agar user tidak kehilangan kerja.
+    if (changes.length > 0) {
+      const proceed = window.confirm(
+        `Anda memiliki ${changes.length} perubahan lokal yang belum di-push ke GitHub.\n\n` +
+          `Melakukan Pull akan MENIMPA seluruh perubahan lokal tersebut dan tidak dapat dibatalkan.\n\n` +
+          `Lanjutkan Pull?`
+      );
+      if (!proceed) return;
+    }
+
     const [owner, repo] = selectedRepoFullName.split('/');
     setIsPulling(true);
     const activeToken =

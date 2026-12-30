@@ -119,6 +119,13 @@ export function useProvidersAndSheets({
     }
   });
 
+  // Ref: akses nilai `providers` terbaru dari dalam callback yang di-memoize
+  // (mencegah stale closure pada handleLoadSheet saat dipanggil dari effect/async lain).
+  const providersRef = useRef(providers);
+  useEffect(() => {
+    providersRef.current = providers;
+  }, [providers]);
+
   useEffect(() => {
     try {
       const nonSecretProviders = providers.map(({ id, name, baseUrl, secretEnvName, model }) => ({
@@ -569,9 +576,11 @@ export function useProvidersAndSheets({
         }
 
         const mergedProviders: AIProviderConfig[] = loaded.providers.map((row) => {
+          // Baca via ref agar selalu melihat state terbaru (bukan snapshot saat useCallback dibuat).
+          // Ini menjaga API Key in-memory yang mungkin sudah diisi user sebelum sheet selesai load.
           const existing =
-            providers.find((p) => p.id === row.id) ||
-            providers.find(
+            providersRef.current.find((p) => p.id === row.id) ||
+            providersRef.current.find(
               (p) =>
                 normalizeBaseUrlClient(p.baseUrl) === normalizeBaseUrlClient(row.baseUrl)
             );
