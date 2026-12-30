@@ -9,6 +9,7 @@ const MAX_ACCOUNTS_PER_SESSION = 15;
 
 interface PendingStateEntry {
   nonceHash: string;
+  appSessionHash?: string;
   expiresAt: number;
 }
 
@@ -44,10 +45,12 @@ export interface PublicGitHubAccount {
 const globalStore = globalThis as typeof globalThis & {
   __oauthPendingStates?: Map<string, PendingStateEntry>;
   __oauthSessions?: Map<string, SessionEntry>;
+  __oauthAppSessionLinks?: Map<string, string>;
 };
 
 const pendingStates = (globalStore.__oauthPendingStates ??= new Map());
 const sessions = (globalStore.__oauthSessions ??= new Map());
+const appSessionLinks = (globalStore.__oauthAppSessionLinks ??= new Map());
 
 export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
@@ -125,7 +128,12 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function createOAuthState(): { state: string; nonce: string } {
+export function hashAppSessionToken(appSessionToken: string | undefined): string | undefined {
+  const trimmed = typeof appSessionToken === 'string' ? appSessionToken.trim() : '';
+  return trimmed ? sha256Hex(trimmed) : undefined;
+}
+
+export function createOAuthState(appSessionToken?: string): { state: string; nonce: string } {
   const now = Date.now();
   for (const [key, entry] of pendingStates.entries()) {
     if (entry.expiresAt <= now) pendingStates.delete(key);
@@ -139,6 +147,7 @@ export function createOAuthState(): { state: string; nonce: string } {
   const nonce = crypto.randomBytes(32).toString('hex');
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
+    appSessionHash: hashAppSessionToken(appSessionToken),
     expiresAt: now + STATE_TTL_MS,
   });
   return { state, nonce };
@@ -147,19 +156,19 @@ export function createOAuthState(): { state: string; nonce: string } {
 export function consumeOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): boolean {
-  if (!incomingState || !cookieNonce) return false;
+): { valid: boolean; appSessionHash?: string } {
+  if (!incomingState || !cookieNonce) return { valid: false };
   const entry = pendingStates.get(incomingState);
-  if (!entry) return false;
+  if (!entry) return { valid: false };
   pendingStates.delete(incomingState); // Single-use
-  if (entry.expiresAt <= Date.now()) return false;
+  if (entry.expiresAt <= Date.now()) return { valid: false };
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
-  return (
+  const valid =
     expectedBuf.length === actualBuf.length &&
-    crypto.timingSafeEqual(expectedBuf, actualBuf)
-  );
+    crypto.timingSafeEqual(expectedBuf, actualBuf);
+  return valid ? { valid: true, appSessionHash: entry.appSessionHash } : { valid: false };
 }
 
 function cleanupSessions(now: number): void {
@@ -304,12 +313,73 @@ export function listPublicSessionAccounts(
     }));
 }
 
+export function linkGithubSessionToAppSession(
+  appSessionTokenOrHash: string | undefined,
+  githubSessionId: string,
+  isAlreadyHashed = false
+): void {
+  const hash = isAlreadyHashed
+    ? appSessionTokenOrHash
+    : hashAppSessionToken(appSessionTokenOrHash);
+  if (!hash || !githubSessionId) return;
+  while (appSessionLinks.size >= MAX_SESSIONS) {
+    const oldestKey = appSessionLinks.keys().next().value;
+    if (!oldestKey) break;
+    appSessionLinks.delete(oldestKey);
+  }
+  appSessionLinks.set(hash, githubSessionId);
+}
+
+export function getLinkedGithubSessionId(
+  appSessionTokenOrHash: string | undefined,
+  isAlreadyHashed = false
+): string | undefined {
+  const hash = isAlreadyHashed
+    ? appSessionTokenOrHash
+    : hashAppSessionToken(appSessionTokenOrHash);
+  if (!hash) return undefined;
+  const sid = appSessionLinks.get(hash);
+  if (!sid) return undefined;
+  if (!getSessionEntry(sid)) {
+    appSessionLinks.delete(hash);
+    return undefined;
+  }
+  return sid;
+}
+
+export function unlinkGithubSessionFromAppSession(
+  appSessionToken: string | undefined
+): void {
+  const hash = hashAppSessionToken(appSessionToken);
+  if (hash) appSessionLinks.delete(hash);
+}
+
+export function resolveSessionIdFromRequest(req: Request): string | undefined {
+  const cookies = parseCookieHeader(req);
+  const cookieSid = cookies[SESSION_COOKIE_NAME];
+  if (cookieSid && getSessionEntry(cookieSid)) {
+    return cookieSid;
+  }
+  const appHeader = req.headers['x-app-session'];
+  if (typeof appHeader === 'string' && appHeader.trim()) {
+    const linkedSid = getLinkedGithubSessionId(appHeader);
+    if (linkedSid) return linkedSid;
+  }
+  return undefined;
+}
+
 export function getSessionToken(sessionId: string | undefined): string | null {
   return getActiveSessionAccount(sessionId)?.accessToken ?? null;
 }
 
 export function deleteSessionToken(sessionId: string | undefined): void {
-  if (sessionId) sessions.delete(sessionId);
+  if (!sessionId) return;
+  sessions.delete(sessionId);
+  for (const [hash, linkedSid] of appSessionLinks.entries()) {
+    if (linkedSid === sessionId) {
+      appSessionLinks.delete(hash);
+    }
+  }
 }
 
 export function renderOAuthCallbackHtml(

@@ -12,15 +12,19 @@ import {
   createOAuthState,
   deleteSessionToken,
   getActiveSessionAccount,
+  getLinkedGithubSessionId,
   getRedirectUri,
   getSessionEntry,
   getSessionToken,
   isAllowedRequestOrigin,
+  linkGithubSessionToAppSession,
   listPublicSessionAccounts,
   parseCookieHeader,
   removeSessionAccount,
   renderOAuthCallbackHtml,
+  resolveSessionIdFromRequest,
   switchSessionAccount,
+  unlinkGithubSessionFromAppSession,
   upsertSessionAccount,
 } from '../oauthHelpers.ts';
 
@@ -91,7 +95,9 @@ async function resolveGitHubAuth(req: Request): Promise<ResolvedGitHubAuth> {
     return { token: custom.trim(), viaCookie: false };
   }
   const cookies = parseCookieHeader(req);
-  const sid = cookies[SESSION_COOKIE_NAME];
+  const cookieSid = cookies[SESSION_COOKIE_NAME];
+  const sid = resolveSessionIdFromRequest(req);
+  const viaCookie = Boolean(cookieSid && sid === cookieSid);
   const account = getActiveSessionAccount(sid);
   if (account) {
     // Jika token OAuth punya waktu kedaluwarsa dan sudah habis, perbarui otomatis memakai refresh_token
@@ -128,13 +134,13 @@ async function resolveGitHubAuth(req: Request): Promise<ResolvedGitHubAuth> {
             refreshToken: refreshData.refresh_token || account.refreshToken,
             expiresInSeconds: refreshData.expires_in,
           });
-          return { token: refreshData.access_token, viaCookie: true };
+          return { token: refreshData.access_token, viaCookie };
         }
       } catch {
         // Fallback ke token lama bila gagal refresh
       }
     }
-    return { token: account.accessToken, viaCookie: true };
+    return { token: account.accessToken, viaCookie };
   }
   return { token: '', viaCookie: false };
 }
@@ -186,7 +192,8 @@ export function mountGitHubOAuthCallbackRoute(app: Express): void {
 
     res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_BASE);
 
-    if (error || !code || !consumeOAuthState(state, stateNonce)) {
+    const stateCheck = consumeOAuthState(state, stateNonce);
+    if (error || !code || !stateCheck.valid) {
       res
         .status(400)
         .type('html')
@@ -228,10 +235,13 @@ export function mountGitHubOAuthCallbackRoute(app: Express): void {
       }
 
       const existingSid = cookies[SESSION_COOKIE_NAME];
+      const linkedSid = stateCheck.appSessionHash
+        ? getLinkedGithubSessionId(stateCheck.appSessionHash, true)
+        : undefined;
       const sessionId =
         existingSid && getSessionEntry(existingSid)
           ? existingSid
-          : crypto.randomBytes(32).toString('hex');
+          : linkedSid || crypto.randomBytes(32).toString('hex');
 
       upsertSessionAccount(sessionId, {
         login: userData.login,
@@ -247,6 +257,10 @@ export function mountGitHubOAuthCallbackRoute(app: Express): void {
         refreshToken: tokenData.refresh_token,
         expiresInSeconds: tokenData.expires_in,
       });
+
+      if (stateCheck.appSessionHash) {
+        linkGithubSessionToAppSession(stateCheck.appSessionHash, sessionId, true);
+      }
 
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
@@ -277,7 +291,10 @@ export function mountGitHubApiRoutes(app: Express): void {
       return;
     }
 
-    const { state, nonce } = createOAuthState();
+    const appSessionHeader = req.headers['x-app-session'];
+    const appSessionToken =
+      typeof appSessionHeader === 'string' ? appSessionHeader : undefined;
+    const { state, nonce } = createOAuthState(appSessionToken);
     res.cookie(STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_BASE,
       maxAge: 10 * 60 * 1000,
@@ -298,8 +315,7 @@ export function mountGitHubApiRoutes(app: Express): void {
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
-    const cookies = parseCookieHeader(req);
-    const sid = cookies[SESSION_COOKIE_NAME];
+    const sid = resolveSessionIdFromRequest(req);
     const configured = Boolean(
       process.env['GITHUB_CLIENT_ID']?.trim() && process.env['GITHUB_CLIENT_SECRET']?.trim()
     );
@@ -319,15 +335,19 @@ export function mountGitHubApiRoutes(app: Express): void {
       return;
     }
     const cookies = parseCookieHeader(req);
-    deleteSessionToken(cookies[SESSION_COOKIE_NAME]);
+    const cookieSid = cookies[SESSION_COOKIE_NAME];
+    const resolvedSid = resolveSessionIdFromRequest(req);
+    if (cookieSid) deleteSessionToken(cookieSid);
+    if (resolvedSid && resolvedSid !== cookieSid) deleteSessionToken(resolvedSid);
+    const appHeader = req.headers['x-app-session'];
+    if (typeof appHeader === 'string') unlinkGithubSessionFromAppSession(appHeader);
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
     res.json({ ok: true });
   });
 
   // Daftar akun GitHub tersimpan di sesi server (tanpa membocorkan token)
   app.get('/api/github/accounts', (req: Request, res: Response) => {
-    const cookies = parseCookieHeader(req);
-    const sid = cookies[SESSION_COOKIE_NAME];
+    const sid = resolveSessionIdFromRequest(req);
     const entry = getSessionEntry(sid);
     res.json({
       accounts: listPublicSessionAccounts(sid),
@@ -361,8 +381,7 @@ export function mountGitHubApiRoutes(app: Express): void {
       }
 
       const verifiedLogin = data.login;
-      const cookies = parseCookieHeader(req);
-      const existingSid = cookies[SESSION_COOKIE_NAME];
+      const existingSid = resolveSessionIdFromRequest(req);
       const sessionId =
         existingSid && getSessionEntry(existingSid)
           ? existingSid
@@ -379,6 +398,11 @@ export function mountGitHubApiRoutes(app: Express): void {
         authMode: 'pat',
         accessToken: rawToken,
       });
+
+      const appHeader = req.headers['x-app-session'];
+      if (typeof appHeader === 'string' && appHeader.trim()) {
+        linkGithubSessionToAppSession(appHeader, sessionId);
+      }
 
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
@@ -412,8 +436,7 @@ export function mountGitHubApiRoutes(app: Express): void {
       return;
     }
 
-    const cookies = parseCookieHeader(req);
-    const sid = cookies[SESSION_COOKIE_NAME];
+    const sid = resolveSessionIdFromRequest(req);
     const switched = switchSessionAccount(sid, login);
     if (!switched) {
       res.status(404).json({
@@ -444,10 +467,11 @@ export function mountGitHubApiRoutes(app: Express): void {
       return;
     }
 
-    const cookies = parseCookieHeader(req);
-    const sid = cookies[SESSION_COOKIE_NAME];
+    const sid = resolveSessionIdFromRequest(req);
     const { remaining, activeLogin } = removeSessionAccount(sid, login);
     if (remaining.length === 0) {
+      const appHeader = req.headers['x-app-session'];
+      if (typeof appHeader === 'string') unlinkGithubSessionFromAppSession(appHeader);
       res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
     }
     res.json({

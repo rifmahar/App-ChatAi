@@ -492,12 +492,22 @@ export function useGitHubSync({
     }
   };
 
+  const clearStaleGitHubSession = useCallback((): void => {
+    setGithubToken('');
+    setGithubAuthMode(null);
+    setGithubUser(null);
+    setGithubAccounts([]);
+  }, []);
+
   const handlePull = async (): Promise<void> => {
     if (!isGitHubAuthed || !selectedRepoFullName || !selectedBranch) return;
     const [owner, repo] = selectedRepoFullName.split('/');
     setIsPulling(true);
+    const activeToken =
+      githubToken ||
+      (githubUser ? patTokensRef.current[githubUser.login.toLowerCase()] || '' : '');
     try {
-      const pulled = await ghPullRepo(githubToken, owner, repo, selectedBranch);
+      const pulled = await ghPullRepo(activeToken, owner, repo, selectedBranch);
       const pulledFiles: WorkspaceFile[] = pulled.files.map((f) => ({
         path: f.path,
         content: f.content,
@@ -523,7 +533,7 @@ export function useGitHubSync({
         skippedCount: pulled.skippedCount,
       });
 
-      const status = await ghGetStatus(githubToken, owner, repo, pulled.branch);
+      const status = await ghGetStatus(activeToken, owner, repo, pulled.branch);
       setRecentCommits(status.commits);
 
       onAfterPull();
@@ -533,11 +543,22 @@ export function useGitHubSync({
         detail: `${owner}/${repo}@${pulled.branch} (${pulled.commitSha.slice(0, 7)})`,
       });
     } catch (err) {
-      pushToast({
-        type: 'error',
-        title: 'Pull dari GitHub gagal',
-        detail: err instanceof Error ? err.message : 'Periksa branch dan izin token.',
-      });
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 401) {
+        clearStaleGitHubSession();
+        pushToast({
+          type: 'error',
+          title: 'Sesi GitHub perlu dihubungkan ulang',
+          detail:
+            'Sesi GitHub di server sempat terputus atau cookie diblokir. Klik Login dengan GitHub lagi untuk melanjutkan.',
+        });
+      } else {
+        pushToast({
+          type: 'error',
+          title: 'Pull dari GitHub gagal',
+          detail: err instanceof Error ? err.message : 'Periksa branch dan izin token.',
+        });
+      }
     } finally {
       setIsPulling(false);
     }
@@ -560,6 +581,10 @@ export function useGitHubSync({
         detail: `HEAD remote: ${status.headSha.slice(0, 7)}`,
       });
     } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 401) {
+        clearStaleGitHubSession();
+      }
       pushToast({
         type: 'error',
         title: 'Gagal memeriksa remote',
@@ -571,6 +596,9 @@ export function useGitHubSync({
   const handlePush = async (): Promise<void> => {
     if (!isGitHubAuthed || !connectedRepo || changes.length === 0 || !commitMessage.trim()) return;
     setIsPushing(true);
+    const activeToken =
+      githubToken ||
+      (githubUser ? patTokensRef.current[githubUser.login.toLowerCase()] || '' : '');
     try {
       const pushChanges = changes.map((c) => {
         const fileObj = files.find((f) => f.path === c.path);
@@ -581,7 +609,7 @@ export function useGitHubSync({
         };
       });
 
-      const res = await ghPushRepo(githubToken, {
+      const res = await ghPushRepo(activeToken, {
         owner: connectedRepo.owner,
         repo: connectedRepo.repo,
         branch: connectedRepo.branch,
@@ -606,7 +634,7 @@ export function useGitHubSync({
       setCommitMessage('');
 
       const status = await ghGetStatus(
-        githubToken,
+        activeToken,
         connectedRepo.owner,
         connectedRepo.repo,
         connectedRepo.branch
@@ -622,16 +650,25 @@ export function useGitHubSync({
       });
     } catch (err) {
       const status = (err as { status?: number } | null)?.status;
-      const isConflict = status === 409;
-      pushToast({
-        type: 'error',
-        title: isConflict ? 'Konflik dengan remote branch' : 'Push ke GitHub gagal',
-        detail: isConflict
-          ? 'Remote branch sudah punya commit baru — klik Pull untuk sinkronkan terlebih dahulu.'
-          : err instanceof Error
-          ? err.message
-          : 'Terjadi kesalahan saat push.',
-      });
+      if (status === 401) {
+        clearStaleGitHubSession();
+        pushToast({
+          type: 'error',
+          title: 'Sesi GitHub perlu dihubungkan ulang',
+          detail: 'Klik Login dengan GitHub lagi sebelum melakukan Push (perubahan lokal Anda aman).',
+        });
+      } else {
+        const isConflict = status === 409;
+        pushToast({
+          type: 'error',
+          title: isConflict ? 'Konflik dengan remote branch' : 'Push ke GitHub gagal',
+          detail: isConflict
+            ? 'Remote branch sudah punya commit baru — klik Pull untuk sinkronkan terlebih dahulu.'
+            : err instanceof Error
+            ? err.message
+            : 'Terjadi kesalahan saat push.',
+        });
+      }
     } finally {
       setIsPushing(false);
     }
