@@ -96,6 +96,183 @@ export function useChatStream({
     return { cleanContent, newlySavedNotes };
   };
 
+  // Helper: Eksekusi streaming payload ke provider
+  const streamPayload = async (
+    assistantId: string,
+    built: { payload: any; customHeaders: Record<string, string> },
+    timeoutSec: number,
+    onChunk: (delta: string) => void
+  ): Promise<Awaited<ReturnType<typeof sendOpenRouterPayload>>> => {
+    return sendOpenRouterPayload(
+      config.apiKey.trim(),
+      config.endpoint,
+      built.payload,
+      built.customHeaders,
+      {
+        signal: abortRef.current!.signal,
+        onReasoning: (delta) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, reasoningContent: (m.reasoningContent || '') + delta }
+                : m
+            )
+          );
+        },
+        onChunk,
+      },
+      config.secretEnvName,
+      activeProviderId,
+      timeoutSec
+    );
+  };
+
+  // Helper: Proses hasil stream sukses
+  const processStreamResult = (
+    result: Awaited<ReturnType<typeof sendOpenRouterPayload>>,
+    assistantId: string,
+    opts: {
+      baseContent?: string;
+      prevAppliedKeys?: Set<string>;
+      sandboxReadFiles?: string[];
+    }
+  ) => {
+    const { baseContent = '', prevAppliedKeys, sandboxReadFiles } = opts;
+    const isContinuation = Boolean(baseContent);
+    const finalRaw = isContinuation ? stitchContinuedOutput(baseContent, result.content) : result.content;
+    const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalRaw);
+    const proposedEdits = extractProposedEdits(cleanContent).map((e) =>
+      prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
+    );
+    const isTruncated =
+      Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
+
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === assistantId
+          ? {
+              ...m,
+              content: cleanContent,
+              reasoningContent: result.reasoning
+                ? isContinuation
+                  ? `${m.reasoningContent ? `${m.reasoningContent}\n` : ''}${result.reasoning}`
+                  : result.reasoning
+                : m.reasoningContent,
+              savedMemoryNotes:
+                newlySavedNotes.length > 0
+                  ? isContinuation
+                    ? Array.from(new Set([...(m.savedMemoryNotes || []), ...newlySavedNotes]))
+                    : newlySavedNotes
+                  : m.savedMemoryNotes,
+              model: result.model || m.model,
+              finishReason: result.finishReason,
+              truncated: isTruncated,
+              error: false,
+              errorDetail: isTruncated
+                ? isContinuation
+                  ? 'Respons lanjutan masih terpotong. Klik "Lanjutkan Respons" lagi untuk menyambung.'
+                  : 'Respons terpotong karena batas max output token atau tag perubahan belum selesai.'
+                : undefined,
+              usage: result.usage || m.usage,
+              proposedEdits,
+              sandboxReadFiles:
+                sandboxReadFiles && sandboxReadFiles.length > 0
+                  ? sandboxReadFiles
+                  : m.sandboxReadFiles,
+            }
+          : m
+      )
+    );
+  };
+
+  // Helper: Tangani error stream
+  const handleStreamCatch = (
+    err: unknown,
+    assistantId: string,
+    opts: {
+      baseContent?: string;
+      continuationBuffer?: string;
+      prevAppliedKeys?: Set<string>;
+      isContinuation?: boolean;
+    }
+  ) => {
+    const { baseContent = '', continuationBuffer = '', prevAppliedKeys, isContinuation = false } = opts;
+    if (err instanceof Error && err.name === 'AbortError') {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== assistantId) return m;
+          if (isContinuation) {
+            const merged = continuationBuffer
+              ? stitchContinuedOutput(baseContent, continuationBuffer)
+              : m.content;
+            const partialEdits = extractProposedEdits(merged).map((e) =>
+              prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
+            );
+            return {
+              ...m,
+              content: merged,
+              truncated: true,
+              errorDetail: 'Lanjutan dihentikan sementara.',
+              proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
+            };
+          }
+          if (!m.content.trim()) {
+            return {
+              ...m,
+              error: true,
+              content: 'Respons dihentikan sebelum model mengirimkan jawaban.',
+            };
+          }
+          const partialEdits = extractProposedEdits(m.content);
+          return {
+            ...m,
+            truncated: true,
+            errorDetail: 'Streaming dihentikan sementara. Anda bisa melanjutkan bagian yang tersisa.',
+            proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
+          };
+        })
+      );
+      pushToast({ type: 'info', title: isContinuation ? 'Lanjutan dihentikan' : 'Streaming dihentikan' });
+    } else {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Terjadi kesalahan saat mengirim payload ke provider.';
+      const partialContent =
+        err instanceof StreamPartialError ? err.partialContent : continuationBuffer;
+      const merged = isContinuation
+        ? stitchContinuedOutput(baseContent, partialContent)
+        : partialContent;
+      const partialEdits = extractProposedEdits(merged).map((e) =>
+        prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
+      );
+
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== assistantId) return m;
+          if (!isContinuation && !m.content.trim() && !merged) {
+            return { ...m, error: true, content: errMsg };
+          }
+          return {
+            ...m,
+            content: merged || m.content,
+            reasoningContent:
+              err instanceof StreamPartialError
+                ? err.partialReasoning || m.reasoningContent
+                : m.reasoningContent,
+            model: err instanceof StreamPartialError ? err.model || m.model : m.model,
+            usage: err instanceof StreamPartialError ? err.usage || m.usage : m.usage,
+            finishReason: err instanceof StreamPartialError ? err.finishReason : m.finishReason,
+            error: true,
+            truncated: true,
+            errorDetail: errMsg,
+            proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
+          };
+        })
+      );
+    }
+  };
+
   const handleSendMessage = async (
     overrideText?: string,
     baseHistory?: ChatMessage[],
@@ -197,34 +374,11 @@ export function useChatStream({
           );
         }
 
-        const result = await sendOpenRouterPayload(
-          config.apiKey.trim(),
-          config.endpoint,
-          currentBuilt.payload,
-          currentBuilt.customHeaders,
-          {
-            signal: controller.signal,
-            onReasoning: (delta) => {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? { ...m, reasoningContent: (m.reasoningContent || '') + delta }
-                    : m
-                )
-              );
-            },
-            onChunk: (delta) => {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: m.content + delta } : m
-                )
-              );
-            },
-          },
-          config.secretEnvName,
-          activeProviderId,
-          timeoutSec
-        );
+        const result = await streamPayload(assistantId, currentBuilt, timeoutSec, (delta) => {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
+          );
+        });
 
         const proposedSoFar = extractProposedEdits(result.content);
         const requestedPaths =
@@ -234,19 +388,53 @@ export function useChatStream({
               )
             : [];
 
-        if (
-          requestedPaths.length > 0 &&
-          proposedSoFar.length === 0 &&
-          round < maxRounds - 1
-        ) {
+        if (requestedPaths.length > 0 && proposedSoFar.length === 0 && round < maxRounds - 1) {
           const limitedPaths = requestedPaths.slice(0, 8);
+          
+          // Budget check: cegah payload membengkak tak terkendali (maks ~80.000 karakter)
+          const SANDBOX_MAX_CHARS = 80000;
+          const currentTotalChars = workingAttached.reduce(
+            (sum, p) => sum + (files.find((f) => f.path === p)?.content.length ?? 0),
+            0
+          );
+          
+          const pathsToAdd: string[] = [];
+          let addedChars = 0;
           for (const p of limitedPaths) {
+            const fileContent = files.find((f) => f.path === p)?.content ?? '';
+            if (currentTotalChars + addedChars + fileContent.length > SANDBOX_MAX_CHARS) {
+              break; // Lewati file ini agar tidak melebihi budget
+            }
+            pathsToAdd.push(p);
+            addedChars += fileContent.length;
+          }
+
+          if (pathsToAdd.length === 0) {
+            // Limit tercapai, tidak bisa menambah file baru. Paksa model menjawab.
+            finalResult = result;
+            pushToast({
+              type: 'info',
+              title: 'Batas Sandbox Tercapai',
+              detail: `Konteks file mencapai ~${(currentTotalChars / 1000).toFixed(0)}k karakter. Pemuatan file dihentikan.`,
+            });
+            break;
+          }
+
+          for (const p of pathsToAdd) {
             sandboxReadSet.add(p);
             if (!workingAttached.includes(p)) {
               workingAttached = [...workingAttached, p];
             }
           }
-          currentPromptText = `${text}\n\n[Sistem Sandbox: Isi file yang Anda minta (${limitedPaths.join(', ')}) telah dimuat ke bagian "Isi file terlampir" di atas. Lanjutkan menjawab permintaan pengguna secara lengkap tanpa mengulangi tag <read_file> untuk file yang sama.]`;
+          
+          const totalChars = currentTotalChars + addedChars;
+          pushToast({
+            type: 'info',
+            title: 'Sandbox Membaca File',
+            detail: `${pathsToAdd.length} file dimuat. Total konteks: ~${(totalChars / 1000).toFixed(1)}k karakter.`,
+          });
+
+          currentPromptText = `${text}\n\n[Sistem Sandbox: Isi file yang Anda minta (${pathsToAdd.join(', ')}) telah dimuat ke bagian "Isi file terlampir" di atas. Lanjutkan menjawab permintaan pengguna secara lengkap tanpa mengulangi tag <read_file> untuk file yang sama.]`;
           continue;
         }
 
@@ -255,105 +443,12 @@ export function useChatStream({
       }
 
       if (finalResult) {
-        const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalResult.content);
-        const proposedEdits = extractProposedEdits(cleanContent);
-        const isTruncated =
-          Boolean(finalResult.truncated) ||
-          detectTruncatedOutput(cleanContent, finalResult.finishReason);
-
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: cleanContent,
-                  reasoningContent: finalResult.reasoning || m.reasoningContent,
-                  sandboxReadFiles:
-                    sandboxReadSet.size > 0 ? Array.from(sandboxReadSet) : undefined,
-                  savedMemoryNotes:
-                    newlySavedNotes.length > 0 ? newlySavedNotes : undefined,
-                  model: finalResult.model || m.model,
-                  finishReason: finalResult.finishReason,
-                  truncated: isTruncated,
-                  error: false,
-                  errorDetail: isTruncated
-                    ? 'Respons terpotong karena batas max output token atau tag perubahan belum selesai.'
-                    : undefined,
-                  usage: finalResult.usage,
-                  proposedEdits,
-                }
-              : m
-          )
-        );
+        processStreamResult(finalResult, assistantId, {
+          sandboxReadFiles: Array.from(sandboxReadSet),
+        });
       }
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== assistantId) return m;
-            if (!m.content.trim()) {
-              return {
-                ...m,
-                error: true,
-                content: 'Respons dihentikan sebelum model mengirimkan jawaban.',
-              };
-            }
-            const partialEdits = extractProposedEdits(m.content);
-            return {
-              ...m,
-              truncated: true,
-              errorDetail: 'Streaming dihentikan sementara. Anda bisa melanjutkan bagian yang tersisa.',
-              proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
-            };
-          })
-        );
-        pushToast({ type: 'info', title: 'Streaming dihentikan' });
-      } else if (err instanceof StreamPartialError) {
-        const partialEdits = extractProposedEdits(err.partialContent);
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: err.partialContent,
-                  reasoningContent: err.partialReasoning || m.reasoningContent,
-                  model: err.model || m.model,
-                  usage: err.usage || m.usage,
-                  finishReason: err.finishReason,
-                  error: true,
-                  truncated: true,
-                  errorDetail: err.message,
-                  proposedEdits: partialEdits.length > 0 ? partialEdits : undefined,
-                }
-              : m
-          )
-        );
-      } else {
-        const errMsg =
-          err instanceof Error
-            ? err.message
-            : 'Terjadi kesalahan saat mengirim payload ke provider.';
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== assistantId) return m;
-            if (m.content.trim()) {
-              const partialEdits = extractProposedEdits(m.content);
-              return {
-                ...m,
-                error: true,
-                truncated: true,
-                errorDetail: errMsg,
-                proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
-              };
-            }
-            return {
-              ...m,
-              error: true,
-              content: errMsg,
-            };
-          })
-        );
-      }
+      handleStreamCatch(err, assistantId, {});
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
@@ -422,118 +517,22 @@ export function useChatStream({
     let continuationBuffer = '';
 
     try {
-      const result = await sendOpenRouterPayload(
-        config.apiKey.trim(),
-        config.endpoint,
-        built.payload,
-        built.customHeaders,
-        {
-          signal: controller.signal,
-          onReasoning: (delta) => {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === targetMessageId
-                  ? { ...m, reasoningContent: (m.reasoningContent || '') + delta }
-                  : m
-              )
-            );
-          },
-          onChunk: (delta) => {
-            continuationBuffer += delta;
-            const liveStitched = stitchContinuedOutput(baseContent, continuationBuffer);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === targetMessageId ? { ...m, content: liveStitched } : m
-              )
-            );
-          },
-        },
-        config.secretEnvName,
-        activeProviderId,
-        timeoutSec
-      );
+      const result = await streamPayload(targetMessageId, built, timeoutSec, (delta) => {
+        continuationBuffer += delta;
+        const liveStitched = stitchContinuedOutput(baseContent, continuationBuffer);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === targetMessageId ? { ...m, content: liveStitched } : m))
+        );
+      });
 
-      const finalRaw = stitchContinuedOutput(baseContent, result.content);
-      const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalRaw);
-      const proposedEdits = extractProposedEdits(cleanContent).map((e) =>
-        prevAppliedKeys.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
-      );
-      const stillTruncated =
-        Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
-
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === targetMessageId
-            ? {
-                ...m,
-                content: cleanContent,
-                reasoningContent: result.reasoning
-                  ? `${m.reasoningContent ? `${m.reasoningContent}\n` : ''}${result.reasoning}`
-                  : m.reasoningContent,
-                savedMemoryNotes:
-                  newlySavedNotes.length > 0
-                    ? Array.from(new Set([...(m.savedMemoryNotes || []), ...newlySavedNotes]))
-                    : m.savedMemoryNotes,
-                model: result.model || m.model,
-                finishReason: result.finishReason,
-                truncated: stillTruncated,
-                error: false,
-                errorDetail: stillTruncated
-                  ? 'Respons lanjutan masih terpotong. Klik "Lanjutkan Respons" lagi untuk menyambung.'
-                  : undefined,
-                usage: result.usage || m.usage,
-                proposedEdits,
-              }
-            : m
-        )
-      );
+      processStreamResult(result, targetMessageId, { baseContent, prevAppliedKeys });
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== targetMessageId) return m;
-            const merged = continuationBuffer
-              ? stitchContinuedOutput(baseContent, continuationBuffer)
-              : m.content;
-            const partialEdits = extractProposedEdits(merged);
-            return {
-              ...m,
-              content: merged,
-              truncated: true,
-              errorDetail: 'Lanjutan dihentikan sementara.',
-              proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
-            };
-          })
-        );
-        pushToast({ type: 'info', title: 'Lanjutan dihentikan' });
-      } else {
-        const merged =
-          err instanceof StreamPartialError
-            ? stitchContinuedOutput(baseContent, err.partialContent)
-            : continuationBuffer
-            ? stitchContinuedOutput(baseContent, continuationBuffer)
-            : baseContent;
-        const partialEdits = extractProposedEdits(merged).map((e) =>
-          prevAppliedKeys.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
-        );
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === targetMessageId
-              ? {
-                  ...m,
-                  content: merged,
-                  error: true,
-                  truncated: true,
-                  errorDetail:
-                    err instanceof Error
-                      ? err.message
-                      : 'Terjadi kesalahan saat melanjutkan respons.',
-                  proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
-                }
-              : m
-          )
-        );
-      }
+      handleStreamCatch(err, targetMessageId, {
+        baseContent,
+        continuationBuffer,
+        prevAppliedKeys,
+        isContinuation: true,
+      });
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
