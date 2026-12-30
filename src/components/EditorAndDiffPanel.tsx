@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { ProposedFileEdit, WorkspaceFile } from '../types';
 import { computeLineDiff, detectLanguageFromPath } from '../lib/diff';
+import { applyPatchBlocksToContent } from '../lib/fileParser';
 
 interface EditorAndDiffPanelProps {
   activeTab: 'editor' | 'diff';
@@ -28,11 +29,33 @@ interface EditorAndDiffPanelProps {
 export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
   const diffTarget = useMemo(() => {
     if (props.previewEdit) {
+      const oldText =
+        props.activeFile?.path === props.previewEdit.path ? props.activeFile.content : '';
+      if (props.previewEdit.action === 'patch') {
+        const patchResult = applyPatchBlocksToContent(
+          oldText,
+          props.previewEdit.patches || []
+        );
+        return {
+          path: props.previewEdit.path,
+          oldText,
+          newText: patchResult.content,
+          isProposed: true,
+          isPatch: true,
+          patchAppliedCount: patchResult.appliedCount,
+          patchFailedCount: patchResult.failedCount,
+          patchError: patchResult.firstError,
+        };
+      }
       return {
         path: props.previewEdit.path,
-        oldText: props.activeFile?.path === props.previewEdit.path ? props.activeFile.content : '',
+        oldText,
         newText: props.previewEdit.action === 'delete' ? '' : props.previewEdit.content,
         isProposed: true,
+        isPatch: false,
+        patchAppliedCount: 0,
+        patchFailedCount: 0,
+        patchError: undefined as string | undefined,
       };
     }
     if (!props.activeFile) return null;
@@ -41,6 +64,10 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
       oldText: props.activeFile.baseContent ?? '',
       newText: props.activeFile.deleted ? '' : props.activeFile.content,
       isProposed: false,
+      isPatch: false,
+      patchAppliedCount: 0,
+      patchFailedCount: 0,
+      patchError: undefined as string | undefined,
     };
   }, [props.previewEdit, props.activeFile]);
 
@@ -212,10 +239,12 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
                   <div className="truncate font-mono text-[12px] font-medium text-slate-900 dark:text-white">
                     {diffTarget.path}
                   </div>
-                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                     <span>
                       {diffTarget.isProposed
-                        ? 'Pratinjau usulan AI vs file lokal'
+                        ? diffTarget.isPatch
+                          ? `Pratinjau patch parsial (${diffTarget.patchAppliedCount} blok cocok)`
+                          : 'Pratinjau usulan AI vs file lokal'
                         : 'Snapshot remote vs file lokal'}
                     </span>
                     <span>·</span>
@@ -246,6 +275,13 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
                   </div>
                 )}
               </div>
+
+              {diffTarget.patchFailedCount > 0 && (
+                <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  <strong>{diffTarget.patchFailedCount} blok patch belum cocok:</strong>{' '}
+                  {diffTarget.patchError || 'Isi file mungkin sudah berubah sebelumnya.'}
+                </div>
+              )}
 
               <div className="min-h-0 flex-1 overflow-auto bg-white font-mono text-[12px] leading-[1.6] dark:bg-slate-950">
                 {diffStats.add === 0 && diffStats.del === 0 ? (

@@ -23,6 +23,7 @@ import type {
 import {
   DEFAULT_RAW_PAYLOAD_TEMPLATE,
   PAYLOAD_PRESETS,
+  SERVER_TIMEOUT_PRESETS,
 } from '../../data/starterWorkspace';
 
 interface ProviderEngineTabProps {
@@ -546,15 +547,61 @@ export function ProviderEngineTab({
                 <input
                   type="number"
                   min={128}
-                  max={65536}
+                  max={128000}
                   step={256}
                   value={config.maxTokens}
                   onChange={(e) =>
-                    onUpdateConfig({ maxTokens: Number(e.target.value) || 8192 })
+                    onUpdateConfig({ maxTokens: Number(e.target.value) || 16384 })
                   }
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[12px] tabular-nums text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-[12.5px] font-medium text-slate-800 dark:text-slate-200">
+                    Batas Waktu Respons Server (Timeout)
+                  </span>
+                  <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                    Berlaku untuk request AI panjang (mis. 180 – 600 detik). Respons yang terpotong tetap bisa disambung dengan tombol &ldquo;Lanjutkan Respons&rdquo;.
+                  </p>
+                </div>
+                <span className="font-mono text-[13px] font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+                  {config.serverTimeoutSec || 300} detik
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {SERVER_TIMEOUT_PRESETS.map((preset) => {
+                  const active = (config.serverTimeoutSec || 300) === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => onUpdateConfig({ serverTimeoutSec: preset.value })}
+                      className={`rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+                        active
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-400 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:bg-indigo-950'
+                      }`}
+                    >
+                      {preset.label} ({preset.hint})
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="range"
+                min={60}
+                max={600}
+                step={30}
+                value={config.serverTimeoutSec || 300}
+                onChange={(e) =>
+                  onUpdateConfig({ serverTimeoutSec: Number(e.target.value) || 300 })
+                }
+                className="w-full accent-indigo-600"
+              />
             </div>
 
             <div className="flex flex-wrap gap-5">

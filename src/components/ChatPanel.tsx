@@ -12,6 +12,7 @@ import {
   FolderTree,
   KeyRound,
   Paperclip,
+  Play,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -37,6 +38,7 @@ interface ChatPanelProps {
   onInputChange: (val: string) => void;
   onSendMessage: (overrideText?: string) => void;
   onRetryMessage: (messageId: string) => void;
+  onContinueMessage: (messageId: string) => void;
   onStopStreaming: () => void;
   onClearChat: () => void;
   isStreaming: boolean;
@@ -262,8 +264,15 @@ export function ChatPanel(props: ChatPanelProps) {
               const isActiveStreamingMsg = props.isStreaming && msg.id === lastMessageId && !isUser;
               const prevMsg = msgIdx > 0 ? props.messages[msgIdx - 1] : null;
               const canRetry = Boolean(
-                msg.error && (msg.retryPrompt || (prevMsg?.role === 'user' && prevMsg.content.trim()))
+                (msg.error || msg.truncated) &&
+                  (msg.retryPrompt || (prevMsg?.role === 'user' && prevMsg.content.trim()))
               );
+              const isPartialInterrupted = Boolean(
+                !isActiveStreamingMsg &&
+                  msg.content.trim() &&
+                  (msg.truncated || msg.errorDetail)
+              );
+              const isPureError = Boolean(msg.error && !isPartialInterrupted);
 
               return (
                 <div
@@ -386,11 +395,11 @@ export function ChatPanel(props: ChatPanelProps) {
                         </pre>
                       )}
 
-                      {msg.error ? (
+                      {isPureError ? (
                         <div className="space-y-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13.5px] leading-relaxed text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-300">
                           <p>{msg.content}</p>
                           {canRetry && (
-                            <div className="flex items-center">
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
                                 disabled={props.isStreaming}
@@ -404,17 +413,58 @@ export function ChatPanel(props: ChatPanelProps) {
                           )}
                         </div>
                       ) : msg.content ? (
-                        <SafeMarkdown content={msg.content} />
+                        <div className="space-y-3">
+                          <SafeMarkdown content={msg.content} />
+                          {isPartialInterrupted && (
+                            <div
+                              className={`space-y-2.5 rounded-xl border px-4 py-3 text-[12.5px] leading-relaxed ${
+                                msg.error
+                                  ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200'
+                                  : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200'
+                              }`}
+                            >
+                              <div className="flex items-start gap-2">
+                                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                <span>
+                                  {msg.errorDetail ||
+                                    'Respons AI terpotong sebelum selesai. Anda dapat langsung melanjutkannya tanpa mengulang dari awal.'}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={props.isStreaming}
+                                  onClick={() => props.onContinueMessage(msg.id)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500"
+                                >
+                                  <Play className="h-3.5 w-3.5" />
+                                  <span>Lanjutkan Respons</span>
+                                </button>
+                                {canRetry && (
+                                  <button
+                                    type="button"
+                                    disabled={props.isStreaming}
+                                    onClick={() => props.onRetryMessage(msg.id)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:bg-indigo-950"
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    <span>Muat Ulang Perintah</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       ) : isActiveStreamingMsg ? (
                         <div className="space-y-1.5">
                           <p className="text-[13.5px] text-slate-500 dark:text-slate-400">
                             {msg.reasoningContent
-                              ? `Model sedang menganalisis (${elapsedSec} dtk)...`
-                              : `Menunggu respons dari model (${elapsedSec} dtk)...`}
+                              ? `Model sedang menganalisis (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
+                              : `Menunggu respons dari model (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`}
                           </p>
                           {elapsedSec >= 15 && cu.totalTokens > 50_000 && (
                             <p className="text-[12px] text-amber-600 dark:text-amber-400">
-                              Payload ~{formatTokenCount(cu.totalTokens)} token sedang diproses OpenRouter. Jika terlalu lama, klik Stop lalu gunakan Mode Sandbox Ringan.
+                              Payload ~{formatTokenCount(cu.totalTokens)} token sedang diproses provider. Jika terlalu lama, klik Stop lalu gunakan Mode Sandbox Ringan atau edit parsial.
                             </p>
                           )}
                         </div>
@@ -452,10 +502,16 @@ export function ChatPanel(props: ChatPanelProps) {
                                     className={`font-mono text-[10.5px] font-semibold ${
                                       edit.action === 'delete'
                                         ? 'text-rose-600 dark:text-rose-400'
+                                        : edit.action === 'patch'
+                                        ? 'text-indigo-600 dark:text-indigo-400'
                                         : 'text-emerald-600 dark:text-emerald-400'
                                     }`}
                                   >
-                                    {edit.action === 'delete' ? 'HAPUS' : 'SIMPAN'}
+                                    {edit.action === 'delete'
+                                      ? 'HAPUS'
+                                      : edit.action === 'patch'
+                                      ? `PATCH · ${edit.patches?.length || 1}`
+                                      : 'SIMPAN'}
                                   </span>
                                   <span className="truncate font-mono text-slate-800 dark:text-slate-200">
                                     {edit.path}

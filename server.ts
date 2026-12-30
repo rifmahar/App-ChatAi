@@ -108,9 +108,10 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`KodeSync Studio berjalan di http://localhost:${PORT}`);
   });
+  server.requestTimeout = 650_000;
 }
 
 startServer().catch((err) => {

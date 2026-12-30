@@ -91,6 +91,12 @@ export function normalizeMemoryLevel(level?: number): ContextMemoryLevel {
   return 2;
 }
 
+export function normalizeServerTimeoutSec(val?: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 300;
+  return Math.max(60, Math.min(600, Math.round(num)));
+}
+
 function selectHistoryWithinBudget(
   history: ChatMessage[],
   availableHistoryTokens: number,
@@ -244,7 +250,7 @@ export function computeContextUsage(
   const filesTokens = contextText ? estimateTokens(contextText) + 12 : 0;
   const draftTokens = draftUserMessage.trim() ? estimateTokens(draftUserMessage) + 6 : 0;
 
-  const reservedOutput = Math.min(config.maxTokens || 8192, Math.floor(maxContextTokens * 0.2));
+  const reservedOutput = Math.min(config.maxTokens || 16384, Math.floor(maxContextTokens * 0.2));
   const historyBudget = Math.max(
     0,
     maxContextTokens -
@@ -351,7 +357,7 @@ export function buildOpenRouterPayload(
   const indexTokens = indexText ? estimateTokens(indexText) + 8 : 0;
   const filesTokens = filesContextText ? estimateTokens(filesContextText) + 12 : 0;
   const draftTokens = latestUserMessage.trim() ? estimateTokens(latestUserMessage) + 6 : 0;
-  const reservedOutput = Math.min(config.maxTokens || 8192, Math.floor(maxContextTokens * 0.2));
+  const reservedOutput = Math.min(config.maxTokens || 16384, Math.floor(maxContextTokens * 0.2));
   const historyBudget = Math.max(
     0,
     maxContextTokens -
@@ -482,4 +488,46 @@ export function createCompactPayloadPreview(payload: Record<string, unknown>): s
     });
   }
   return JSON.stringify(clone, null, 2);
+}
+
+/**
+ * Membangun payload lanjutan ("Lanjutkan Respons") ketika output AI terpotong akibat timeout atau max_tokens.
+ */
+export function buildContinuationPayload(
+  config: OpenRouterConfig,
+  priorHistory: ChatMessage[],
+  partialAssistantContent: string,
+  workspaceFiles: WorkspaceFile[],
+  attachedPaths: string[]
+): BuildPayloadResult {
+  const tailSnippet = partialAssistantContent.slice(-900);
+  const continuationInstruction = [
+    'Respons Anda sebelumnya terpotong sebelum selesai (kemungkinan karena timeout atau batas token output).',
+    'Di bawah ini adalah akhir dari teks yang sudah Anda hasilkan:',
+    '```text',
+    tailSnippet,
+    '```',
+    'INSTRUKSI KETAT:',
+    '1. LANJUTKAN tepat dari karakter/baris terakhir di atas tanpa mengulang kode atau penjelasan yang sudah terkirim.',
+    '2. Jika sebelumnya Anda sedang berada di dalam tag <file path="..."> atau <patch path="...">, langsung teruskan isi sisanya lalu tutup dengan </file> atau </patch>.',
+    '3. Jangan membungkus ulang tag pembuka yang sudah dimulai sebelumnya, dan jangan menyingkat kode dengan "// ...existing code".',
+  ].join('\n');
+
+  const historyWithPartial: ChatMessage[] = [
+    ...priorHistory,
+    {
+      id: 'partial-continue-anchor',
+      role: 'assistant',
+      content: partialAssistantContent,
+      createdAt: Date.now(),
+    },
+  ];
+
+  return buildOpenRouterPayload(
+    config,
+    historyWithPartial,
+    continuationInstruction,
+    workspaceFiles,
+    attachedPaths
+  );
 }

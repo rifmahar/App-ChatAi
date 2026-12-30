@@ -25,6 +25,7 @@ import {
   fetchProviderModels,
   normalizeBaseUrlClient,
   normalizeMemoryLevel,
+  normalizeServerTimeoutSec,
   testProviderConnection,
 } from '../lib/api';
 import {
@@ -65,6 +66,7 @@ export function useProvidersAndSheets({
         ...DEFAULT_OPENROUTER_CONFIG,
         ...parsed,
         contextMemoryLevel: normalizeMemoryLevel(parsed.contextMemoryLevel),
+        serverTimeoutSec: normalizeServerTimeoutSec(parsed.serverTimeoutSec),
         projectMemory: typeof parsed.projectMemory === 'string' ? parsed.projectMemory : '',
         apiKey: '',
         hasSheetApiKey: false,

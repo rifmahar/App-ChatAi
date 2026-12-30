@@ -4,6 +4,7 @@ import type { ContextUsageInfo, OpenRouterConfig } from '../../types';
 import {
   CONTEXT_MEMORY_LEVELS,
   CONTEXT_WINDOW_PRESETS,
+  SERVER_TIMEOUT_PRESETS,
 } from '../../data/starterWorkspace';
 import { formatTokenCount } from '../../lib/api';
 
@@ -317,6 +318,57 @@ export function ContextMemoryTab({
           />
           Aktifkan Mode Sandbox (kirim indeks semua file + biarkan AI membaca file seperlunya)
         </label>
+      </div>
+
+      {/* Waktu Tunggu Respons Server (180s - 600s) */}
+      <div className="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-[13px] font-semibold text-slate-900 dark:text-white">
+              Waktu Tunggu Respons Server (Timeout)
+            </div>
+            <p className="text-[12px] text-slate-500 dark:text-slate-400">
+              Atur batas tunggu sebelum server memutus stream (180 detik hingga 600 detik untuk file atau reasoning panjang).
+            </p>
+          </div>
+          <span className="font-mono text-[13.5px] font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+            {config.serverTimeoutSec || 300} detik
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {SERVER_TIMEOUT_PRESETS.map((preset) => {
+            const active = (config.serverTimeoutSec || 300) === preset.value;
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                onClick={() => onUpdateConfig({ serverTimeoutSec: preset.value })}
+                className={`rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700 dark:hover:bg-indigo-500'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+                }`}
+              >
+                {preset.label} ({preset.hint})
+              </button>
+            );
+          })}
+        </div>
+        <input
+          type="range"
+          min={60}
+          max={600}
+          step={30}
+          value={config.serverTimeoutSec || 300}
+          onChange={(e) => onUpdateConfig({ serverTimeoutSec: Number(e.target.value) || 300 })}
+          className="w-full accent-indigo-600"
+        />
+        <div className="flex justify-between font-mono text-[11px] tabular-nums text-slate-400">
+          <span>60 dtk</span>
+          <span>180 dtk</span>
+          <span>300 dtk</span>
+          <span>600 dtk (10 mnt)</span>
+        </div>
       </div>
     </div>
   );

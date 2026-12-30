@@ -20,6 +20,13 @@ export const CONTEXT_WINDOW_PRESETS = [
   { label: '1 Juta', value: 1_000_000 },
 ];
 
+export const SERVER_TIMEOUT_PRESETS = [
+  { label: '180 dtk', hint: '3 menit', value: 180 },
+  { label: '300 dtk', hint: '5 menit', value: 300 },
+  { label: '450 dtk', hint: '7,5 menit', value: 450 },
+  { label: '600 dtk', hint: '10 menit', value: 600 },
+];
+
 export const CONTEXT_MEMORY_LEVELS: Array<{
   level: 1 | 2 | 3;
   title: string;
@@ -53,7 +60,7 @@ export const DEFAULT_RAW_PAYLOAD_TEMPLATE = JSON.stringify(
   {
     model: '{{MODEL}}',
     temperature: 0.3,
-    max_tokens: 8192,
+    max_tokens: 16384,
     top_p: 0.95,
     stream: true,
     provider: {
@@ -170,7 +177,7 @@ export const DEFAULT_OPENROUTER_CONFIG: OpenRouterConfig = {
   model: 'google/gemini-2.5-flash',
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   temperature: 0.3,
-  maxTokens: 8192,
+  maxTokens: 16384,
   maxContextTokens: 1_000_000,
   contextMemoryLevel: 2,
   projectMemory: '',
@@ -182,6 +189,7 @@ export const DEFAULT_OPENROUTER_CONFIG: OpenRouterConfig = {
   customHeadersJson: '{}',
   autoIncludeWorkspaceContext: true,
   sandboxIndexMode: true,
+  serverTimeoutSec: 300,
 };
 
 export const INITIAL_STARTER_FILES: WorkspaceFile[] = [
@@ -260,10 +268,10 @@ export const PAYLOAD_PRESETS = [
   {
     id: 'coding',
     label: 'Coding Presisi',
-    description: 'Suhu rendah, cocok untuk refactor dan patch file.',
+    description: 'Suhu rendah, cocok untuk edit parsial (<patch>) maupun tulis ulang.',
     temperature: 0.15,
     topP: 0.9,
-    maxTokens: 4096,
+    maxTokens: 16384,
     extra: '{\n  "provider": {\n    "allow_fallbacks": true\n  }\n}',
   },
   {
@@ -272,7 +280,7 @@ export const PAYLOAD_PRESETS = [
     description: 'Tambahan parameter reasoning untuk analisis arsitektur.',
     temperature: 0.4,
     topP: 0.95,
-    maxTokens: 6144,
+    maxTokens: 16384,
     extra: '{\n  "reasoning": {\n    "effort": "medium"\n  },\n  "provider": {\n    "allow_fallbacks": true\n  }\n}',
   },
   {
@@ -281,7 +289,7 @@ export const PAYLOAD_PRESETS = [
     description: 'Memaksa keluaran dalam format objek JSON.',
     temperature: 0.2,
     topP: 0.9,
-    maxTokens: 2048,
+    maxTokens: 4096,
     extra: '{\n  "response_format": {\n    "type": "json_object"\n  }\n}',
   },
 ];

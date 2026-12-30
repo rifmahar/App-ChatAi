@@ -13,11 +13,17 @@ export interface FileChangeSummary {
   deletions: number;
 }
 
+export interface PatchBlock {
+  search: string;
+  replace: string;
+}
+
 export interface ProposedFileEdit {
   id: string;
   path: string;
   content: string;
-  action: 'upsert' | 'delete';
+  action: 'upsert' | 'patch' | 'delete';
+  patches?: PatchBlock[];
   applied?: boolean;
 }
 
@@ -39,6 +45,9 @@ export interface ChatMessage {
     totalTokens?: number;
   };
   error?: boolean;
+  errorDetail?: string;
+  truncated?: boolean;
+  finishReason?: string;
   retryPrompt?: string;
 }
 
@@ -119,6 +128,7 @@ export interface OpenRouterConfig {
   customHeadersJson: string; // JSON object opsional
   autoIncludeWorkspaceContext: boolean;
   sandboxIndexMode: boolean; // kirim indeks pohon file ringan + dukung baca file otomatis (<read_file>)
+  serverTimeoutSec?: number; // batas waktu respons server dalam detik (180..600)
 }
 
 export interface GitHubUser {

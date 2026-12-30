@@ -250,6 +250,7 @@ export default function App() {
           onInputChange={chat.setChatInput}
           onSendMessage={chat.handleSendMessage}
           onRetryMessage={chat.handleRetryMessage}
+          onContinueMessage={chat.handleContinueMessage}
           onStopStreaming={chat.handleStopStreaming}
           onClearChat={chat.clearMessages}
           isStreaming={chat.isStreaming}
@@ -292,9 +293,25 @@ export default function App() {
                 previewEdit={workspace.previewEdit}
                 onClearPreviewEdit={() => workspace.setPreviewEdit(null)}
                 onApplyPreviewEdit={(edit) => {
-                  workspace.applyEditToWorkspace(edit);
+                  const res = workspace.applyEditToWorkspace(edit);
+                  if (!res.ok) {
+                    pushToast({
+                      type: 'error',
+                      title: `Gagal menerapkan ke ${edit.path}`,
+                      detail: res.error || 'Blok patch tidak cocok dengan isi file.',
+                    });
+                    return;
+                  }
                   workspace.setPreviewEdit(null);
-                  pushToast({ type: 'success', title: `Perubahan diterapkan ke ${edit.path}` });
+                  pushToast({
+                    type: res.failedPatches ? 'info' : 'success',
+                    title: res.failedPatches
+                      ? `Sebagian patch diterapkan ke ${edit.path}`
+                      : `Perubahan diterapkan ke ${edit.path}`,
+                    detail: res.failedPatches
+                      ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok.`
+                      : undefined,
+                  });
                 }}
                 isAttached={
                   workspace.activeFilePath

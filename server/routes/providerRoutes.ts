@@ -177,12 +177,21 @@ async function handleProviderChatProxy(req: Request, res: Response): Promise<voi
     }
 
     const wantsStream = payloadObj.stream === true;
+    const rawTimeoutSec = Number(req.body?.timeoutSec);
+    const serverTimeoutSec = Number.isFinite(rawTimeoutSec)
+      ? Math.max(60, Math.min(600, Math.round(rawTimeoutSec)))
+      : 300;
+    const timeoutMs = serverTimeoutSec * 1000;
+
+    req.setTimeout(timeoutMs + 15_000);
+    res.setTimeout(timeoutMs + 15_000);
+
     const upstreamController = new AbortController();
     let timedOut = false;
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
       upstreamController.abort();
-    }, 180_000);
+    }, timeoutMs);
 
     const onClientClose = (): void => {
       if (!res.writableFinished) {
@@ -259,12 +268,12 @@ async function handleProviderChatProxy(req: Request, res: Response): Promise<voi
         clearInterval(heartbeat);
         if (!res.writableEnded) {
           const msg = timedOut
-            ? 'Waktu tunggu ke OpenRouter habis (180 detik). Payload kemungkinan terlalu berat untuk model ini — coba gunakan Mode Sandbox Ringan atau model berkapasitas besar.'
+            ? `Waktu tunggu respons habis (${serverTimeoutSec} detik). Jika sebagian kode sudah tampil, klik "Lanjutkan Respons", naikkan batas waktu hingga 600 detik, atau gunakan edit parsial (<patch>).`
             : streamErr instanceof Error && streamErr.name === 'AbortError'
             ? 'Permintaan streaming dibatalkan.'
             : streamErr instanceof Error
             ? streamErr.message
-            : 'Gagal membaca stream respons dari OpenRouter.';
+            : 'Gagal membaca stream respons dari provider.';
           res.write(`data: ${JSON.stringify({ error: { message: msg } })}\n\n`);
           res.write('data: [DONE]\n\n');
         }

@@ -16,6 +16,7 @@ import {
   formatTokenCount,
   isHeavyOrBoilerplateFile,
 } from '../lib/api';
+import { applyPatchBlocksToContent } from '../lib/fileParser';
 import type { PushToastFn } from './useToasts';
 
 export interface UseWorkspaceFilesOptions {
@@ -174,10 +175,44 @@ export function useWorkspaceFiles({
     pushToast({ type: 'info', title: `Perubahan pada ${path} dibatalkan` });
   };
 
-  const applyEditToWorkspace = (edit: ProposedFileEdit): void => {
+  const applyEditToWorkspace = (
+    edit: ProposedFileEdit
+  ): { ok: boolean; error?: string; appliedPatches?: number; failedPatches?: number } => {
     if (edit.action === 'delete') {
       handleDeleteFile(edit.path);
-      return;
+      return { ok: true };
+    }
+    if (edit.action === 'patch') {
+      const target = files.find((f) => f.path === edit.path && !f.deleted);
+      if (!target) {
+        return {
+          ok: false,
+          error: `File ${edit.path} tidak ditemukan di workspace untuk ditambal.`,
+        };
+      }
+      const patchRes = applyPatchBlocksToContent(target.content, edit.patches || []);
+      if (patchRes.appliedCount === 0) {
+        return {
+          ok: false,
+          error:
+            patchRes.firstError ||
+            `Tidak ada blok <search> yang cocok dengan isi ${edit.path}.`,
+          appliedPatches: 0,
+          failedPatches: patchRes.failedCount,
+        };
+      }
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === edit.path ? { ...f, content: patchRes.content, deleted: false } : f
+        )
+      );
+      setActiveFilePath(edit.path);
+      return {
+        ok: true,
+        appliedPatches: patchRes.appliedCount,
+        failedPatches: patchRes.failedCount,
+        error: patchRes.firstError,
+      };
     }
     setFiles((prev) => {
       const idx = prev.findIndex((f) => f.path === edit.path);
@@ -189,6 +224,7 @@ export function useWorkspaceFiles({
       return next;
     });
     setActiveFilePath(edit.path);
+    return { ok: true };
   };
 
   const applyPulledWorkspace = (

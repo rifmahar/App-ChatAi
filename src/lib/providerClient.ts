@@ -1,10 +1,14 @@
 import type { OpenRouterKeyInfo, OpenRouterModel } from '../types';
+import { detectTruncatedOutput } from './fileParser';
 import {
   fetchJsonSafe,
   isHtmlPayload,
+  isProxyMethodDowngrade404,
+  isRedirectResponse,
   mergeAppSessionHeaders,
   notifyAppAuthRequired,
   sleepWithAbort,
+  warmupProxySession,
 } from './httpClient';
 
 export function normalizeBaseUrlClient(raw: string): string {
@@ -136,11 +140,40 @@ export interface OpenRouterResponseResult {
   content: string;
   reasoning?: string;
   model?: string;
+  finishReason?: string;
+  truncated?: boolean;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
   };
+}
+
+export class StreamPartialError extends Error {
+  partialContent: string;
+  partialReasoning?: string;
+  model?: string;
+  finishReason?: string;
+  usage?: OpenRouterResponseResult['usage'];
+
+  constructor(
+    message: string,
+    partial: {
+      partialContent: string;
+      partialReasoning?: string;
+      model?: string;
+      finishReason?: string;
+      usage?: OpenRouterResponseResult['usage'];
+    }
+  ) {
+    super(message);
+    this.name = 'StreamPartialError';
+    this.partialContent = partial.partialContent;
+    this.partialReasoning = partial.partialReasoning;
+    this.model = partial.model;
+    this.finishReason = partial.finishReason;
+    this.usage = partial.usage;
+  }
 }
 
 export async function sendOpenRouterPayload(
@@ -150,26 +183,54 @@ export async function sendOpenRouterPayload(
   customHeaders: Record<string, string>,
   callbacks: StreamCallbacks,
   secretEnvName?: string,
-  providerId?: string
+  providerId?: string,
+  timeoutSec?: number
 ): Promise<OpenRouterResponseResult> {
   let res: Response | null = null;
   let contentType = '';
   let bufferedBodyText: string | null = null;
+  const maxAttempts = 3;
 
-  for (let attempt = 0; attempt <= 2; attempt++) {
-    res = await fetch('/api/provider/chat', {
-      method: 'POST',
-      headers: mergeAppSessionHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        apiKey,
-        secretEnvName: secretEnvName?.trim() || undefined,
-        providerId: providerId?.trim() || undefined,
-        endpoint,
-        payload,
-        customHeaders,
-      }),
-      signal: callbacks.signal,
-    });
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      res = await fetch('/api/provider/chat', {
+        method: 'POST',
+        credentials: 'include',
+        redirect: 'manual',
+        headers: mergeAppSessionHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          apiKey,
+          secretEnvName: secretEnvName?.trim() || undefined,
+          providerId: providerId?.trim() || undefined,
+          endpoint,
+          payload,
+          customHeaders,
+          timeoutSec,
+        }),
+        signal: callbacks.signal,
+      });
+    } catch (err) {
+      if (
+        attempt < maxAttempts - 1 &&
+        !(err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        await warmupProxySession(callbacks.signal);
+        await sleepWithAbort(400 * (attempt + 1), callbacks.signal);
+        continue;
+      }
+      throw err;
+    }
+
+    if (isRedirectResponse(res)) {
+      if (attempt < maxAttempts - 1) {
+        await warmupProxySession(callbacks.signal);
+        await sleepWithAbort(400 * (attempt + 1), callbacks.signal);
+        continue;
+      }
+      throw new Error(
+        'Koneksi proxy sempat mengalihkan permintaan chat. Silakan kirim ulang.'
+      );
+    }
 
     contentType = res.headers.get('content-type') || '';
 
@@ -179,13 +240,19 @@ export async function sendOpenRouterPayload(
     }
 
     bufferedBodyText = await res.text();
-    if (isHtmlPayload(contentType, bufferedBodyText)) {
-      if (attempt < 2) {
-        await sleepWithAbort(500 * (attempt + 1), callbacks.signal);
+    if (
+      isHtmlPayload(contentType, bufferedBodyText) ||
+      isProxyMethodDowngrade404('POST', res.status, bufferedBodyText)
+    ) {
+      if (attempt < maxAttempts - 1) {
+        await warmupProxySession(callbacks.signal);
+        await sleepWithAbort(450 * (attempt + 1), callbacks.signal);
         continue;
       }
       throw new Error(
-        'Server proxy sedang bersiap atau mengembalikan halaman HTML, bukan respons AI. Silakan klik "Muat Ulang Perintah".'
+        isHtmlPayload(contentType, bufferedBodyText)
+          ? 'Server proxy sedang bersiap atau mengembalikan halaman HTML, bukan respons AI. Silakan klik "Muat Ulang Perintah".'
+          : 'Permintaan chat sempat dialihkan oleh proxy sebelum sampai ke server. Silakan kirim ulang.'
       );
     }
     break;
@@ -217,6 +284,7 @@ export async function sendOpenRouterPayload(
     let fullContent = '';
     let fullReasoning = '';
     let resolvedModel = typeof payload.model === 'string' ? payload.model : undefined;
+    let finishReason: string | undefined = undefined;
     let usage: OpenRouterResponseResult['usage'] = undefined;
 
     const processLine = (rawLine: string): void => {
@@ -229,7 +297,7 @@ export async function sendOpenRouterPayload(
         model?: string;
         error?: { message?: string };
         choices?: Array<{
-          finish_reason?: string;
+          finish_reason?: string | null;
           delta?: {
             content?: string | null;
             reasoning?: string | null;
@@ -262,6 +330,9 @@ export async function sendOpenRouterPayload(
       }
 
       const choice = parsed.choices?.[0];
+      if (choice?.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
       const reasoningDelta =
         choice?.delta?.reasoning ??
         choice?.delta?.reasoning_content ??
@@ -280,21 +351,38 @@ export async function sendOpenRouterPayload(
       }
     };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
 
-      for (const rawLine of lines) {
-        processLine(rawLine);
+        for (const rawLine of lines) {
+          processLine(rawLine);
+        }
       }
-    }
 
-    if (buffer.trim()) {
-      processLine(buffer);
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+    } catch (streamErr) {
+      if (fullContent.trim()) {
+        const msg =
+          streamErr instanceof Error
+            ? streamErr.message
+            : 'Stream respons terputus sebelum selesai.';
+        throw new StreamPartialError(msg, {
+          partialContent: fullContent,
+          partialReasoning: fullReasoning || undefined,
+          model: resolvedModel,
+          finishReason,
+          usage,
+        });
+      }
+      throw streamErr;
     }
 
     if (!fullContent.trim()) {
@@ -312,6 +400,8 @@ export async function sendOpenRouterPayload(
       content: fullContent,
       reasoning: fullReasoning || undefined,
       model: resolvedModel,
+      finishReason,
+      truncated: detectTruncatedOutput(fullContent, finishReason),
       usage,
     };
   }
@@ -321,7 +411,10 @@ export async function sendOpenRouterPayload(
   let data: {
     model?: string;
     error?: { message?: string };
-    choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+    choices?: Array<{
+      finish_reason?: string | null;
+      message?: { content?: string | Array<{ text?: string }> };
+    }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   };
   try {
@@ -336,6 +429,7 @@ export async function sendOpenRouterPayload(
     throw new Error(data.error.message);
   }
 
+  const finishReason = data.choices?.[0]?.finish_reason || undefined;
   const rawMsg = data.choices?.[0]?.message?.content;
   let content = '';
   if (typeof rawMsg === 'string') {
@@ -351,6 +445,8 @@ export async function sendOpenRouterPayload(
   return {
     content,
     model: data.model || (typeof payload.model === 'string' ? payload.model : undefined),
+    finishReason,
+    truncated: detectTruncatedOutput(content, finishReason),
     usage: data.usage
       ? {
           promptTokens: data.usage.prompt_tokens,

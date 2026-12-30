@@ -30,6 +30,36 @@ export function isHtmlPayload(contentType: string, text: string): boolean {
   return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html');
 }
 
+export function isRedirectResponse(res: Response): boolean {
+  return res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+}
+
+export function isProxyMethodDowngrade404(
+  method: string,
+  status: number,
+  bodyText: string
+): boolean {
+  return (
+    method.toUpperCase() !== 'GET' &&
+    status === 404 &&
+    bodyText.includes('Endpoint API tidak ditemukan (GET ')
+  );
+}
+
+export async function warmupProxySession(signal?: AbortSignal): Promise<void> {
+  try {
+    await fetch('/api/app-auth/status', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: mergeAppSessionHeaders(),
+      signal,
+    });
+  } catch {
+    // Abaikan kegagalan sementara saat warmup; percobaan ulang request utama akan menanganinya
+  }
+}
+
 export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -76,23 +106,61 @@ export async function fetchJsonSafe<T>(
   let attempt = 0;
   const urlStr = typeof input === 'string' ? input : input.toString();
   const isPublicAppAuth = urlStr.startsWith('/api/app-auth/');
+  const method = (init?.method || 'GET').toUpperCase();
+  // Untuk POST/PUT/DELETE, pastikan 3xx dari proxy tidak diam-diam menurunkan method menjadi GET
+  const effectiveTransportRetries = Math.max(2, maxHtmlRetries);
 
   while (true) {
-    const res = await fetch(input, {
-      ...init,
-      headers: mergeAppSessionHeaders(init?.headers),
-    });
-    const contentType = res.headers.get('content-type') || '';
-    const rawText = await res.text();
-
-    if (isHtmlPayload(contentType, rawText)) {
-      if (attempt < maxHtmlRetries) {
+    let res: Response;
+    try {
+      res = await fetch(input, {
+        ...init,
+        credentials: init?.credentials ?? 'include',
+        redirect: init?.redirect ?? (method === 'GET' ? 'follow' : 'manual'),
+        headers: mergeAppSessionHeaders(init?.headers),
+      });
+    } catch (err) {
+      if (
+        attempt < effectiveTransportRetries &&
+        !(err instanceof DOMException && err.name === 'AbortError')
+      ) {
         attempt += 1;
-        await sleepWithAbort(500 * attempt, init?.signal ?? undefined);
+        await warmupProxySession(init?.signal ?? undefined);
+        await sleepWithAbort(350 * attempt, init?.signal ?? undefined);
+        continue;
+      }
+      throw err;
+    }
+
+    if (isRedirectResponse(res)) {
+      if (attempt < effectiveTransportRetries) {
+        attempt += 1;
+        await warmupProxySession(init?.signal ?? undefined);
+        await sleepWithAbort(350 * attempt, init?.signal ?? undefined);
         continue;
       }
       throw new Error(
-        'Server sedang bersiap atau mengembalikan halaman HTML, bukan JSON. Coba muat ulang perintah.'
+        'Koneksi proxy sempat mengalihkan permintaan. Silakan ulangi perintah Anda.'
+      );
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const rawText = await res.text();
+
+    if (
+      isHtmlPayload(contentType, rawText) ||
+      isProxyMethodDowngrade404(method, res.status, rawText)
+    ) {
+      if (attempt < effectiveTransportRetries) {
+        attempt += 1;
+        await warmupProxySession(init?.signal ?? undefined);
+        await sleepWithAbort(450 * attempt, init?.signal ?? undefined);
+        continue;
+      }
+      throw new Error(
+        isHtmlPayload(contentType, rawText)
+          ? 'Server sedang bersiap atau mengembalikan halaman HTML, bukan JSON. Coba muat ulang perintah.'
+          : 'Permintaan sempat dialihkan oleh proxy sebelum sampai ke server. Silakan coba lagi.'
       );
     }
 
