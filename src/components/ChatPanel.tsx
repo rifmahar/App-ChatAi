@@ -20,8 +20,10 @@ import {
   Square,
   Terminal,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
+import { PromptPresetPanel } from './PromptPresetPanel';
 import type {
   ChatMessage,
   ContextUsageInfo,
@@ -95,6 +97,8 @@ const STARTER_PROMPTS = [
 
 export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [presetPanelOpen, setPresetPanelOpen] = useState(false);
   const [expandedPayloadId, setExpandedPayloadId] = useState<string | null>(null);
   const [expandedReasoningId, setExpandedReasoningId] = useState<string | null>(null);
   const [expandedUserFilesId, setExpandedUserFilesId] = useState<string | null>(null);
@@ -639,7 +643,7 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           )}
 
-          <div className="rounded-2xl border border-slate-200 bg-white px-4 pt-3 pb-2.5 shadow-sm transition-colors focus-within:border-indigo-500 dark:border-slate-800 dark:bg-slate-900 dark:focus-within:border-indigo-500">
+          <div className="relative rounded-2xl border border-slate-200 bg-white px-4 pt-3 pb-2.5 shadow-sm transition-colors focus-within:border-indigo-500 dark:border-slate-800 dark:bg-slate-900 dark:focus-within:border-indigo-500">
             {/* File konteks yang dilampirkan — ringkas otomatis jika > 4 file */}
             {props.attachedPaths.length > 0 && (
               <div className="mb-2">
@@ -705,6 +709,7 @@ export function ChatPanel(props: ChatPanelProps) {
             )}
 
             <textarea
+              ref={textareaRef}
               rows={2}
               value={props.inputValue}
               onChange={(e) => props.onInputChange(e.target.value)}
@@ -723,6 +728,19 @@ export function ChatPanel(props: ChatPanelProps) {
                 >
                   <Paperclip className="h-3.5 w-3.5" />
                   <span>File</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPresetPanelOpen((v) => !v)}
+                  title="Preset prompt siap pakai: build APK, audit kode, perbaikan bug, performa, dan lainnya"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-colors whitespace-nowrap ${
+                    presetPanelOpen
+                      ? 'bg-indigo-600 text-white hover:bg-indigo-700 dark:hover:bg-indigo-500'
+                      : 'text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+                  }`}
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>Preset</span>
                 </button>
                 {sandboxEnabled && props.totalWorkspaceFiles > 0 && (
                   <button
@@ -788,6 +806,16 @@ export function ChatPanel(props: ChatPanelProps) {
                 )}
               </div>
             </div>
+
+            {/* Panel preset prompt — popover di atas input chat (desktop), bottom-sheet (mobile) */}
+            <PromptPresetPanel
+              open={presetPanelOpen}
+              onClose={() => setPresetPanelOpen(false)}
+              onSelectPreset={(prompt) => {
+                props.onInputChange(prompt);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+            />
           </div>
         </div>
       </div>
