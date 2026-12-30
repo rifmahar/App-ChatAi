@@ -1,0 +1,126 @@
+// Token sesi login pribadi hanya disimpan di memori JS aktif (tidak pernah di localStorage/sessionStorage).
+let appSessionToken = '';
+let authRequiredCallback: (() => void) | null = null;
+
+export function setAppSessionToken(token: string): void {
+  appSessionToken = token.trim();
+}
+
+export function getAppSessionToken(): string {
+  return appSessionToken;
+}
+
+export function clearAppSessionToken(): void {
+  appSessionToken = '';
+}
+
+export function notifyAppAuthRequired(): void {
+  appSessionToken = '';
+  authRequiredCallback?.();
+}
+
+export function onAppAuthRequired(cb: (() => void) | null): void {
+  authRequiredCallback = cb;
+}
+
+export function isHtmlPayload(contentType: string, text: string): boolean {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('text/html')) return true;
+  const trimmed = text.trimStart().slice(0, 80).toLowerCase();
+  return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html');
+}
+
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function mergeAppSessionHeaders(initHeaders?: HeadersInit): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (initHeaders instanceof Headers) {
+    initHeaders.forEach((v, k) => {
+      merged[k] = v;
+    });
+  } else if (Array.isArray(initHeaders)) {
+    for (const [k, v] of initHeaders) {
+      merged[k] = v;
+    }
+  } else if (initHeaders) {
+    Object.assign(merged, initHeaders);
+  }
+  if (appSessionToken) {
+    merged['X-App-Session'] = appSessionToken;
+  }
+  return merged;
+}
+
+export async function fetchJsonSafe<T>(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  fallbackError: string,
+  maxHtmlRetries = 2
+): Promise<{ status: number; ok: boolean; data: T }> {
+  let attempt = 0;
+  const urlStr = typeof input === 'string' ? input : input.toString();
+  const isPublicAppAuth = urlStr.startsWith('/api/app-auth/');
+
+  while (true) {
+    const res = await fetch(input, {
+      ...init,
+      headers: mergeAppSessionHeaders(init?.headers),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const rawText = await res.text();
+
+    if (isHtmlPayload(contentType, rawText)) {
+      if (attempt < maxHtmlRetries) {
+        attempt += 1;
+        await sleepWithAbort(500 * attempt, init?.signal ?? undefined);
+        continue;
+      }
+      throw new Error(
+        'Server sedang bersiap atau mengembalikan halaman HTML, bukan JSON. Coba muat ulang perintah.'
+      );
+    }
+
+    if (!rawText.trim()) {
+      if (!res.ok) {
+        throw new Error(`${fallbackError} (${res.status})`);
+      }
+      return { status: res.status, ok: res.ok, data: {} as T };
+    }
+
+    try {
+      const parsed = JSON.parse(rawText) as T;
+      if (
+        !isPublicAppAuth &&
+        res.status === 401 &&
+        parsed &&
+        typeof parsed === 'object' &&
+        (parsed as { code?: string }).code === 'APP_AUTH_REQUIRED'
+      ) {
+        notifyAppAuthRequired();
+      }
+      return { status: res.status, ok: res.ok, data: parsed };
+    } catch {
+      throw new Error(
+        !res.ok
+          ? `${fallbackError} (${res.status}): ${rawText.slice(0, 180)}`
+          : 'Respons server bukan format JSON yang valid. Coba ulangi beberapa saat lagi.'
+      );
+    }
+  }
+}

@@ -42,6 +42,7 @@ export interface PersistResult {
   /** true bila dilewati karena bukan admin / Sheets belum dikonfigurasi. */
   skipped?: boolean;
   error?: string;
+  savedKeyMeta?: Record<string, SavedKeyMeta>;
 }
 
 export type ProviderPersister = (
@@ -99,7 +100,7 @@ export function createProviderPersister(
           detail: `Tab "${result.tabName}" diperbarui (${result.updatedRows} baris). API Key dienkripsi AES-256-GCM sebelum ditulis.`,
         });
 
-        return { ok: true };
+        return { ok: true, savedKeyMeta: result.savedKeyMeta };
       } catch (err) {
         const message =
           err instanceof Error

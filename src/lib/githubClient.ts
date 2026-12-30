@@ -1,0 +1,243 @@
+import type {
+  GitHubBranch,
+  GitHubCommit,
+  GitHubRepo,
+  GitHubUser,
+} from '../types';
+import { fetchJsonSafe, mergeAppSessionHeaders } from './httpClient';
+
+export interface GitHubOAuthStatus {
+  connected: boolean;
+  configured: boolean;
+  callbackUrl: string;
+}
+
+export async function ghGetOAuthStatus(): Promise<GitHubOAuthStatus> {
+  try {
+    const { ok, data } = await fetchJsonSafe<GitHubOAuthStatus>(
+      '/api/auth/status',
+      { credentials: 'include' },
+      'Gagal memeriksa status OAuth.'
+    );
+    if (!ok) {
+      return {
+        connected: false,
+        configured: false,
+        callbackUrl: `${window.location.origin}/auth/callback`,
+      };
+    }
+    return data;
+  } catch {
+    return {
+      connected: false,
+      configured: false,
+      callbackUrl: `${window.location.origin}/auth/callback`,
+    };
+  }
+}
+
+export async function ghGetOAuthUrl(): Promise<string> {
+  const { ok, data } = await fetchJsonSafe<{ url?: string; error?: string }>(
+    '/api/auth/url',
+    { credentials: 'include' },
+    'Gagal mendapatkan URL login GitHub OAuth.'
+  );
+  if (!ok || !data.url) {
+    throw new Error(data.error || 'Gagal mendapatkan URL login GitHub OAuth.');
+  }
+  return data.url;
+}
+
+export async function ghLogoutOAuth(): Promise<void> {
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'include',
+    headers: mergeAppSessionHeaders(),
+  });
+}
+
+function ghAuthHeaders(token: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token.trim()) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return headers;
+}
+
+export async function ghGetUser(token: string): Promise<GitHubUser> {
+  const { ok, data } = await fetchJsonSafe<GitHubUser & { error?: string }>(
+    '/api/github/user',
+    {
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+    },
+    'Token GitHub tidak valid.'
+  );
+  if (!ok) throw new Error(data.error || 'Token GitHub tidak valid.');
+  return data;
+}
+
+export async function ghListRepos(token: string): Promise<GitHubRepo[]> {
+  const { ok, data } = await fetchJsonSafe<{ repos?: GitHubRepo[]; error?: string }>(
+    '/api/github/repos',
+    {
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+    },
+    'Gagal memuat repositori.'
+  );
+  if (!ok) throw new Error(data.error || 'Gagal memuat repositori.');
+  return data.repos || [];
+}
+
+export async function ghCreateRepo(
+  token: string,
+  payload: { name: string; description: string; private: boolean }
+): Promise<GitHubRepo> {
+  const { ok, data } = await fetchJsonSafe<{ repo?: GitHubRepo; error?: string }>(
+    '/api/github/repos',
+    {
+      method: 'POST',
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    },
+    'Gagal membuat repositori.',
+    0
+  );
+  if (!ok || !data.repo) throw new Error(data.error || 'Gagal membuat repositori.');
+  return data.repo;
+}
+
+export async function ghListBranches(token: string, owner: string, repo: string): Promise<GitHubBranch[]> {
+  const { ok, data } = await fetchJsonSafe<{ branches?: GitHubBranch[]; error?: string }>(
+    `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+    {
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+    },
+    'Gagal memuat branch.'
+  );
+  if (!ok) throw new Error(data.error || 'Gagal memuat branch.');
+  return data.branches || [];
+}
+
+export async function ghCreateBranch(
+  token: string,
+  owner: string,
+  repo: string,
+  name: string,
+  fromSha: string
+): Promise<GitHubBranch> {
+  const { ok, data } = await fetchJsonSafe<GitHubBranch & { error?: string }>(
+    `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+    {
+      method: 'POST',
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+      body: JSON.stringify({ name, fromSha }),
+    },
+    'Gagal membuat branch baru.',
+    0
+  );
+  if (!ok) throw new Error(data.error || 'Gagal membuat branch baru.');
+  return { name: data.name, sha: data.sha };
+}
+
+export async function ghGetStatus(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string
+): Promise<{ headSha: string; commits: GitHubCommit[] }> {
+  const encodedBranch = branch.split('/').map(encodeURIComponent).join('/');
+  const { ok, data } = await fetchJsonSafe<{ headSha?: string; commits?: GitHubCommit[]; error?: string }>(
+    `/api/github/status/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodedBranch}`,
+    {
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+    },
+    'Gagal memeriksa status remote.'
+  );
+  if (!ok) throw new Error(data.error || 'Gagal memeriksa status remote.');
+  return { headSha: data.headSha || '', commits: data.commits || [] };
+}
+
+export interface PullRepoResponse {
+  owner: string;
+  repo: string;
+  branch: string;
+  commitSha: string;
+  treeSha: string;
+  commitMessage: string;
+  commitAuthor: string;
+  commitDate: string;
+  truncated: boolean;
+  skippedCount: number;
+  files: Array<{ path: string; content: string; sha: string; size: number }>;
+}
+
+export async function ghPullRepo(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string
+): Promise<PullRepoResponse> {
+  const { ok, data } = await fetchJsonSafe<PullRepoResponse & { error?: string }>(
+    '/api/github/pull',
+    {
+      method: 'POST',
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+      body: JSON.stringify({ owner, repo, branch }),
+    },
+    'Gagal melakukan pull dari GitHub.'
+  );
+  if (!ok) throw new Error(data.error || 'Gagal melakukan pull dari GitHub.');
+  return data;
+}
+
+export interface PushRepoResponse {
+  success: boolean;
+  commitSha: string;
+  shortSha: string;
+  treeSha: string;
+  commitUrl: string;
+  changedCount: number;
+  syncedFileShas: Record<string, string>;
+}
+
+export async function ghPushRepo(
+  token: string,
+  body: {
+    owner: string;
+    repo: string;
+    branch: string;
+    baseCommitSha: string;
+    commitMessage: string;
+    changes: Array<{ path: string; content?: string; action: 'upsert' | 'delete' }>;
+    force?: boolean;
+  }
+): Promise<PushRepoResponse> {
+  const { status, ok, data } = await fetchJsonSafe<
+    PushRepoResponse & { error?: string; remoteHeadSha?: string }
+  >(
+    '/api/github/push',
+    {
+      method: 'POST',
+      headers: ghAuthHeaders(token),
+      credentials: 'include',
+      body: JSON.stringify(body),
+    },
+    'Gagal melakukan push ke GitHub.',
+    0
+  );
+  if (!ok) {
+    const err = new Error(data.error || 'Gagal melakukan push ke GitHub.') as Error & { status?: number };
+    err.status = status;
+    throw err;
+  }
+  return data;
+}

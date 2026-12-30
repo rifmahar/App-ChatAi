@@ -58,7 +58,7 @@ export interface OpenRouterKeyInfo {
   isFreeTier?: boolean;
 }
 
-export type SettingsTab = 'openrouter' | 'github' | 'context';
+export type SettingsTab = 'openrouter' | 'engine' | 'sheets' | 'github' | 'context';
 
 export type ContextMemoryLevel = 1 | 2 | 3;
 
