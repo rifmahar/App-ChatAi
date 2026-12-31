@@ -36,6 +36,7 @@ import { CURATED_OPENROUTER_MODELS } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
 import { SafeMarkdown } from '../lib/markdown';
 import { GoogleSignInButton } from './common/GoogleSignInButton';
+import { enhanceUserPrompt } from '../lib/promptEnhancer';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -104,6 +105,8 @@ export function ChatPanel(props: ChatPanelProps) {
   const [expandedUserFilesId, setExpandedUserFilesId] = useState<string | null>(null);
   const [showAllAttachments, setShowAllAttachments] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [isEnhancing, setIsEnhancing] = useState(false);
+  const enhanceAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -135,6 +138,26 @@ export function ChatPanel(props: ChatPanelProps) {
       if (!props.isStreaming && props.inputValue.trim()) {
         props.onSendMessage();
       }
+    }
+  };
+
+  const handleEnhancePrompt = async (): Promise<void> => {
+    if (!props.inputValue.trim() || isEnhancing) return;
+    setIsEnhancing(true);
+    const controller = new AbortController();
+    enhanceAbortRef.current = controller;
+    try {
+      const enhanced = await enhanceUserPrompt({
+        config: props.config,
+        currentInput: props.inputValue,
+        signal: controller.signal,
+      });
+      if (enhanced) {
+        props.onInputChange(enhanced);
+      }
+    } finally {
+      setIsEnhancing(false);
+      enhanceAbortRef.current = null;
     }
   };
 
@@ -783,6 +806,23 @@ export function ChatPanel(props: ChatPanelProps) {
                     <Trash2 className="h-4 w-4" />
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleEnhancePrompt()}
+                  disabled={!props.inputValue.trim() || isEnhancing || props.isStreaming}
+                  title="Enhanced Prompt — sempurnakan instruksi agar lebih terstruktur dan tepat"
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-[12px] font-medium transition-colors disabled:opacity-40 ${
+                    isEnhancing
+                      ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-300'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:bg-indigo-950'
+                  }`}
+                >
+                  <Sparkles className={`h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 ${isEnhancing ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">
+                    {isEnhancing ? 'Menyempurnakan...' : 'Enhance'}
+                  </span>
+                </button>
 
                 {props.isStreaming ? (
                   <button
