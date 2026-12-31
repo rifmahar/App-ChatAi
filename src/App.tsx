@@ -9,7 +9,7 @@
  * - useChatStream (streaming chat, Sandbox <read_file>, Memori Lv.3, proposed edits)
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { SettingsTab } from './types';
 import {
   buildOpenRouterPayload,
