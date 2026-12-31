@@ -25,6 +25,7 @@ import type { SavePrdPayload } from './components/modals/PrdBuilderModal';
 import { CURATED_OPENROUTER_MODELS } from './data/starterWorkspace';
 import { useTheme } from './hooks/useTheme';
 import { useToasts } from './hooks/useToasts';
+import { useDebouncedValue } from './hooks/useDebouncedValue';
 import { useAppAuth } from './hooks/useAppAuth';
 import { useWorkspaceFiles } from './hooks/useWorkspaceFiles';
 import { useProvidersAndSheets } from './hooks/useProvidersAndSheets';
@@ -125,10 +126,26 @@ export default function App() {
     setSettingsOpen(false);
   }, []);
 
-  // Stabilkan callback agar komponen anak (ChatPanel, EditorAndDiffPanel, dll) tidak re-render tidak perlu
+  // Stabilkan callback agar komponen anak (ChatPanel, EditorAndDiffPanel, dll) tidak re-render tidak perlu.
+  // Nilai chat/config terbaru dibaca lewat ref sehingga identitas callback tidak berubah tiap ketikan
+  // (sebelumnya deps chat.messages + chat.chatInput memecah memoisasi SettingsModal & ChatPanel).
+  const latestChatRef = useRef({
+    config: provState.config,
+    messages: chat.messages,
+    chatInput: chat.chatInput,
+  });
+  useEffect(() => {
+    latestChatRef.current = {
+      config: provState.config,
+      messages: chat.messages,
+      chatInput: chat.chatInput,
+    };
+  }, [provState.config, chat.messages, chat.chatInput]);
+
   const handleAttachAllFiles = useCallback(() => {
-    workspace.handleAttachAllFiles(provState.config, chat.messages, chat.chatInput);
-  }, [workspace.handleAttachAllFiles, provState.config, chat.messages, chat.chatInput]);
+    const { config, messages, chatInput } = latestChatRef.current;
+    workspace.handleAttachAllFiles(config, messages, chatInput);
+  }, [workspace.handleAttachAllFiles]);
 
   const handleActivateLightweightSandbox = useCallback(() => {
     workspace.handleActivateLightweightSandbox(() =>
@@ -449,20 +466,25 @@ export default function App() {
     ]
   );
 
-  // Hitung pemakaian context token live (hingga 1.000.000 token)
+  // Hitung pemakaian context token live (hingga 1.000.000 token).
+  // Pesan & input di-debounce agar estimasi token yang berat tidak dihitung ulang
+  // pada setiap ketikan maupun setiap chunk streaming — referensi objek contextUsage
+  // jadi lebih stabil dan memo() di panel utama tetap efektif.
+  const debouncedMessages = useDebouncedValue(chat.messages, 400);
+  const debouncedChatInput = useDebouncedValue(chat.chatInput, 250);
   const contextUsage = useMemo(
     () =>
       computeContextUsage(
         provState.config,
-        chat.messages,
-        chat.chatInput,
+        debouncedMessages,
+        debouncedChatInput,
         workspace.files,
         workspace.attachedPaths
       ),
     [
       provState.config,
-      chat.messages,
-      chat.chatInput,
+      debouncedMessages,
+      debouncedChatInput,
       workspace.files,
       workspace.attachedPaths,
     ]

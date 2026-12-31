@@ -79,13 +79,25 @@ export function useProvidersAndSheets({
 
   useEffect(() => {
     try {
+      // Kontrak keamanan (PRD §2): HANYA field non-rahasia yang boleh masuk localStorage.
+      // Destructure di bawah adalah blacklist — bila field rahasia baru ditambahkan ke
+      // OpenRouterConfig, wajib ikut di-strip di sini. Assertion DEV di bawah adalah
+      // jaring pengaman terakhir agar kebocoran terlihat di console, bukan diam-diam.
       const {
         apiKey: _secretKey,
         hasSheetApiKey: _hasSheetKey,
         sheetApiKeyMask: _sheetMask,
         ...nonSecretPrefs
       } = config;
-      localStorage.setItem('kodesync-openrouter-prefs', JSON.stringify(nonSecretPrefs));
+      const serialized = JSON.stringify(nonSecretPrefs);
+      if (import.meta.env.DEV && /"apiKey"\s*:/.test(serialized)) {
+        console.error(
+          '[KodeSync][Keamanan] Field "apiKey" terdeteksi pada preferensi yang akan ' +
+            'disimpan ke localStorage. Secret TIDAK boleh disimpan di sini — ' +
+            'periksa stripping di efek persist "kodesync-openrouter-prefs".'
+        );
+      }
+      localStorage.setItem('kodesync-openrouter-prefs', serialized);
     } catch {
       // Abaikan jika storage tidak tersedia
     }
@@ -128,6 +140,9 @@ export function useProvidersAndSheets({
 
   useEffect(() => {
     try {
+      // Whitelist eksplisit (bukan blacklist): hanya metadata non-rahasia provider yang
+      // diserialisasi. API Key, mask, dan metadata enkripsi Sheet tidak pernah menyentuh
+      // localStorage. Assertion DEV di bawah menjaga whitelist tetap lengkap ke depan.
       const nonSecretProviders = providers.map(({ id, name, baseUrl, secretEnvName, model }) => ({
         id,
         name,
@@ -135,7 +150,14 @@ export function useProvidersAndSheets({
         secretEnvName,
         model,
       }));
-      localStorage.setItem('kodesync-providers', JSON.stringify(nonSecretProviders));
+      const serialized = JSON.stringify(nonSecretProviders);
+      if (import.meta.env.DEV && /"apiKey"\s*:/.test(serialized)) {
+        console.error(
+          '[KodeSync][Keamanan] Field "apiKey" terdeteksi pada data provider yang akan ' +
+            'disimpan ke localStorage. Whitelist di efek persist "kodesync-providers" tidak lengkap!'
+        );
+      }
+      localStorage.setItem('kodesync-providers', serialized);
     } catch {
       // Abaikan jika storage tidak tersedia
     }

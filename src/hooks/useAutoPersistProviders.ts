@@ -124,6 +124,10 @@ export function useAutoPersistProviders(options: AutoPersistOptions): AutoPersis
       cancelTimer();
       const snapshotProviders = current.providers;
       const snapshotActiveId = current.activeProviderId;
+      // Simpan baseline lama dulu — fingerprint TIDAK boleh dianggap sinkron
+      // sebelum tulis benar-benar sukses, otherwise efek tidak akan pernah
+      // memicu tulis ulang untuk state yang sama (perubahan hilang diam-diam).
+      const previousFingerprint = fingerprintRef.current;
       fingerprintRef.current = buildProviderFingerprint(snapshotProviders, snapshotActiveId);
 
       const result = await persister(snapshotProviders, snapshotActiveId, successTitle);
@@ -138,7 +142,19 @@ export function useAutoPersistProviders(options: AutoPersistOptions): AutoPersis
         fingerprintRef.current = buildProviderFingerprint(postSaveProviders, snapshotActiveId);
       }
 
-      dirtyRef.current = !result.ok && !result.skipped;
+      if (!result.ok && !result.skipped) {
+        // Tulis gagal: rollback fingerprint ke baseline lama agar perubahan
+        // berikutnya tetap terdeteksi sebagai "beda", tandai dirty, dan tampilkan
+        // indikator "belum tersimpan" di UI. Tidak ada auto-retry di sini untuk
+        // menghindari loop请求 saat kegagalan persisten (kuota/jaringan) —
+        // pemulihan lewat perubahan state berikutnya atau flushNow() manual.
+        fingerprintRef.current = previousFingerprint;
+        dirtyRef.current = true;
+        current.onChangePending(true);
+      } else {
+        // Sukses atau skipped (no-op): baseline sudah sinkron.
+        dirtyRef.current = false;
+      }
       return result;
     },
     [cancelTimer]

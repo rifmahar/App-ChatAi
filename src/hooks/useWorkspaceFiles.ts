@@ -89,57 +89,59 @@ export function useWorkspaceFiles({
     );
   }, []);
 
-  const handleAttachAllFiles = (
-    config: OpenRouterConfig,
-    messages: ChatMessage[],
-    chatInput: string
-  ): void => {
-    const activeFiles = filesRef.current.filter((f) => !f.deleted);
-    const smartFiles = activeFiles.filter((f) => !isHeavyOrBoilerplateFile(f.path, f.content));
-    const chosen = smartFiles.length > 0 ? smartFiles : activeFiles;
-    const chosenPaths = chosen.map((f) => f.path);
-    const skippedCount = activeFiles.length - chosenPaths.length;
+  // Distabilkan dengan useCallback agar memo() di App.tsx (ChatPanel/FileTreePanel/
+  // SettingsModal) tetap efektif; isi file selalu dibaca via filesRef.
+  const handleAttachAllFiles = useCallback(
+    (config: OpenRouterConfig, messages: ChatMessage[], chatInput: string): void => {
+      const activeFiles = filesRef.current.filter((f) => !f.deleted);
+      const smartFiles = activeFiles.filter((f) => !isHeavyOrBoilerplateFile(f.path, f.content));
+      const chosen = smartFiles.length > 0 ? smartFiles : activeFiles;
+      const chosenPaths = chosen.map((f) => f.path);
+      const skippedCount = activeFiles.length - chosenPaths.length;
 
-    setAttachedPaths(chosenPaths);
+      setAttachedPaths(chosenPaths);
 
-    const nextUsage = computeContextUsage(config, messages, chatInput, filesRef.current, chosenPaths);
-    if (nextUsage.totalTokens > 90_000) {
+      const nextUsage = computeContextUsage(config, messages, chatInput, filesRef.current, chosenPaths);
+      if (nextUsage.totalTokens > 90_000) {
+        pushToast({
+          type: 'info',
+          title: `${chosenPaths.length} file dilampirkan (~${formatTokenCount(nextUsage.totalTokens)} token)`,
+          detail:
+            'Payload cukup besar untuk model :free. Anda bisa beralih ke Mode Sandbox Ringan agar AI membaca file seperlunya saja.',
+        });
+      } else {
+        pushToast({
+          type: 'info',
+          title: `${chosenPaths.length} file kode dilampirkan`,
+          detail:
+            skippedCount > 0
+              ? `${skippedCount} file aset/boilerplate besar dilewati otomatis (tetap terindeks di Sandbox).`
+              : undefined,
+        });
+      }
+    },
+    [pushToast]
+  );
+
+  const handleActivateLightweightSandbox = useCallback(
+    (onEnableSandboxConfig: () => void): void => {
+      const activeTarget =
+        activeFilePath && filesRef.current.some((f) => f.path === activeFilePath && !f.deleted)
+          ? [activeFilePath]
+          : [];
+      setAttachedPaths(activeTarget);
+      onEnableSandboxConfig();
       pushToast({
-        type: 'info',
-        title: `${chosenPaths.length} file dilampirkan (~${formatTokenCount(nextUsage.totalTokens)} token)`,
+        type: 'success',
+        title: 'Mode Sandbox Ringan aktif',
         detail:
-          'Payload cukup besar untuk model :free. Anda bisa beralih ke Mode Sandbox Ringan agar AI membaca file seperlunya saja.',
+          activeTarget.length > 0
+            ? `Semua ${totalWorkspaceFiles} file tetap terindeks; hanya ${activeTarget[0]} yang dikirim penuh.`
+            : `Semua ${totalWorkspaceFiles} file terindeks ringan — AI akan membaca isi file seperlunya.`,
       });
-    } else {
-      pushToast({
-        type: 'info',
-        title: `${chosenPaths.length} file kode dilampirkan`,
-        detail:
-          skippedCount > 0
-            ? `${skippedCount} file aset/boilerplate besar dilewati otomatis (tetap terindeks di Sandbox).`
-            : undefined,
-      });
-    }
-  };
-
-  const handleActivateLightweightSandbox = (
-    onEnableSandboxConfig: () => void
-  ): void => {
-    const activeTarget =
-      activeFilePath && filesRef.current.some((f) => f.path === activeFilePath && !f.deleted)
-        ? [activeFilePath]
-        : [];
-    setAttachedPaths(activeTarget);
-    onEnableSandboxConfig();
-    pushToast({
-      type: 'success',
-      title: 'Mode Sandbox Ringan aktif',
-      detail:
-        activeTarget.length > 0
-          ? `Semua ${totalWorkspaceFiles} file tetap terindeks; hanya ${activeTarget[0]} yang dikirim penuh.`
-          : `Semua ${totalWorkspaceFiles} file terindeks ringan — AI akan membaca isi file seperlunya.`,
-    });
-  };
+    },
+    [activeFilePath, totalWorkspaceFiles, pushToast]
+  );
 
   const handleClearAttachedFiles = useCallback((): void => {
     setAttachedPaths([]);
@@ -299,27 +301,30 @@ export function useWorkspaceFiles({
     [commitFiles]
   );
 
-  const applyPulledWorkspace = (
-    pulledFiles: WorkspaceFile[],
-    defaultPick: string | null
-  ): void => {
-    commitFiles(pulledFiles);
-    setActiveFilePath(defaultPick);
-    setAttachedPaths(defaultPick ? [defaultPick] : []);
-    setPreviewEdit(null);
-  };
+  const applyPulledWorkspace = useCallback(
+    (pulledFiles: WorkspaceFile[], defaultPick: string | null): void => {
+      commitFiles(pulledFiles);
+      setActiveFilePath(defaultPick);
+      setAttachedPaths(defaultPick ? [defaultPick] : []);
+      setPreviewEdit(null);
+    },
+    [commitFiles]
+  );
 
-  const markWorkspacePushed = (syncedFileShas: Record<string, string>): void => {
-    commitFiles(
-      filesRef.current
-        .filter((f) => !f.deleted)
-        .map((f) => ({
-          ...f,
-          baseContent: f.content,
-          sha: syncedFileShas[f.path] || f.sha,
-        }))
-    );
-  };
+  const markWorkspacePushed = useCallback(
+    (syncedFileShas: Record<string, string>): void => {
+      commitFiles(
+        filesRef.current
+          .filter((f) => !f.deleted)
+          .map((f) => ({
+            ...f,
+            baseContent: f.content,
+            sha: syncedFileShas[f.path] || f.sha,
+          }))
+      );
+    },
+    [commitFiles]
+  );
 
   return {
     files,
