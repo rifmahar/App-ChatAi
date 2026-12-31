@@ -123,10 +123,10 @@ export function useDriveChatSync({
 
   const sessionOwner: ChatSessionOwner | null = useMemo(
     () =>
-      appUser
+      appUser?.id
         ? { id: appUser.id, username: appUser.username, role: appUser.role }
         : null,
-    [appUser]
+    [appUser?.id, appUser?.username, appUser?.role]
   );
 
   const isAdmin = appUser?.role === 'admin';
@@ -163,6 +163,15 @@ export function useDriveChatSync({
   const prevUserIdRef = useRef<string | null>(null);
   const prevStreamingRef = useRef(false);
   const autoLoadedKeyRef = useRef<string | null>(null);
+  const serverModeActiveRef = useRef(serverModeActive);
+  serverModeActiveRef.current = serverModeActive;
+  const prevShowAllRef = useRef(showAllUsersForAdmin);
+  const appUserRef = useRef(appUser);
+  appUserRef.current = appUser;
+  const showAllUsersRef = useRef(showAllUsersForAdmin);
+  showAllUsersRef.current = showAllUsersForAdmin;
+  const isAdminRef = useRef(isAdmin);
+  isAdminRef.current = isAdmin;
 
   const handleExpiredToken = useCallback((notice?: string): void => {
     clearCachedDriveToken();
@@ -297,21 +306,35 @@ export function useDriveChatSync({
     [appUser?.username, config.projectMemory, handleExpiredToken, pushToast, replaceMessages, serverModeActive, setConfig]
   );
 
+  const loadFromDriveFileRef = useRef(loadFromDriveFile);
+  loadFromDriveFileRef.current = loadFromDriveFile;
+  const refreshOAuthFilesRef = useRef(refreshOAuthFiles);
+  refreshOAuthFilesRef.current = refreshOAuthFiles;
+  const refreshServerFilesRef = useRef(refreshServerFiles);
+  refreshServerFilesRef.current = refreshServerFiles;
+
   // Periksa status Drive Service Account otomatis saat login user terverifikasi
   useEffect(() => {
-    if (!appAuthenticated || !appUser) {
-      setDriveFiles([]);
-      setDriveMode('oauth');
-      setServerDriveStatus({ configured: false, missingEnv: [] });
-      setLastDriveSyncedAt(null);
-      autoLoadedKeyRef.current = null;
-      prevUserIdRef.current = null;
+    const currentUser = appUserRef.current;
+    if (!appAuthenticated || !currentUser) {
+      if (prevUserIdRef.current !== null) {
+        prevUserIdRef.current = null;
+        autoLoadedKeyRef.current = null;
+        setDriveFiles((prev) => (prev.length === 0 ? prev : []));
+        setDriveMode((prev) => (prev === 'oauth' ? prev : 'oauth'));
+        setServerDriveStatus((prev) =>
+          !prev.configured && prev.missingEnv.length === 0
+            ? prev
+            : { configured: false, missingEnv: [] }
+        );
+        setLastDriveSyncedAt(null);
+      }
       return;
     }
 
     let cancelled = false;
-    const isNewUser = prevUserIdRef.current !== appUser.id;
-    prevUserIdRef.current = appUser.id;
+    const isNewUser = prevUserIdRef.current !== currentUser.id;
+    prevUserIdRef.current = currentUser.id;
     if (isNewUser) {
       autoLoadedKeyRef.current = null;
     }
@@ -323,26 +346,34 @@ export function useDriveChatSync({
       try {
         const status = await getServerDriveChatStatus();
         if (cancelled) return;
-        setServerDriveStatus(status);
+        setServerDriveStatus((prev) =>
+          prev.configured === status.configured &&
+          prev.folderId === status.folderId &&
+          prev.folderName === status.folderName &&
+          prev.serviceAccountEmail === status.serviceAccountEmail &&
+          prev.missingEnv.join(',') === status.missingEnv.join(',')
+            ? prev
+            : status
+        );
         if (status.configured) {
           setDriveMode('server-sa');
           setNeedsAuth(false);
           setIsCheckingAuth(false);
           setAuthNotice(null);
           const list = await listServerDriveFiles({
-            includeAll: isAdmin && showAllUsersForAdmin,
+            includeAll: isAdminRef.current && showAllUsersRef.current,
           });
           if (cancelled) return;
           setDriveFiles(list);
 
-          const targetKey = `${appUser.id}::${activeRepoKey}`;
+          const targetKey = `${currentUser.id}::${activeRepoKey}`;
           const matched = list.find(
             (f) =>
               f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase() &&
               isDriveFileMatchingUser(f, {
-                id: appUser.id,
-                username: appUser.username,
-                role: appUser.role,
+                id: currentUser.id,
+                username: currentUser.username,
+                role: currentUser.role,
               })
           );
           if (
@@ -351,13 +382,13 @@ export function useDriveChatSync({
             autoLoadedKeyRef.current !== targetKey
           ) {
             autoLoadedKeyRef.current = targetKey;
-            await loadFromDriveFile(matched.fileId, {
+            await loadFromDriveFileRef.current(matched.fileId, {
               silent: false,
               forceServer: true,
             });
           }
         } else {
-          setDriveMode('oauth');
+          setDriveMode((prev) => (prev === 'oauth' ? prev : 'oauth'));
         }
       } catch (err) {
         if (!cancelled) {
@@ -378,41 +409,48 @@ export function useDriveChatSync({
     return () => {
       cancelled = true;
     };
-  }, [appAuthenticated, appUser, isAdmin, showAllUsersForAdmin, activeRepoKey, loadFromDriveFile]);
+  }, [appAuthenticated, appUser?.id, activeRepoKey]);
 
-  // Pantau status Firebase Auth untuk mode OAuth pribadi (fallback bila Service Account folder belum diatur)
+  // Pantau status Firebase Auth untuk mode OAuth pribadi (cukup 1 kali subscribe)
   useEffect(() => {
     const unsubscribe = initDriveAuth(
       (signedInUser, accessToken) => {
-        setDriveUser(signedInUser);
-        setNeedsAuth(false);
-        setIsCheckingAuth(false);
-        setAuthNotice(null);
-        if (!serverModeActive) {
-          void refreshOAuthFiles(accessToken);
+        setDriveUser((prev) => (prev?.uid === signedInUser.uid ? prev : signedInUser));
+        setNeedsAuth((prev) => (prev ? false : prev));
+        setIsCheckingAuth((prev) => (prev ? false : prev));
+        setAuthNotice((prev) => (prev === null ? prev : null));
+        if (!serverModeActiveRef.current) {
+          void refreshOAuthFilesRef.current(accessToken);
         }
       },
       (signedInUser) => {
-        setDriveUser(signedInUser || null);
-        if (!serverModeActive) {
-          setNeedsAuth(true);
-          setDriveFiles([]);
+        setDriveUser((prev) => {
+          const next = signedInUser || null;
+          if (!prev && !next) return prev;
+          if (prev && next && prev.uid === next.uid) return prev;
+          return next;
+        });
+        if (!serverModeActiveRef.current) {
+          setNeedsAuth((prev) => (prev ? prev : true));
+          setDriveFiles((prev) => (prev.length === 0 ? prev : []));
         }
-        setIsCheckingAuth(false);
+        setIsCheckingAuth((prev) => (prev ? false : prev));
       }
     );
     return unsubscribe;
-  }, [refreshOAuthFiles, serverModeActive]);
+  }, []);
 
-  // Muat ulang daftar file saat Admin mengubah filter "Semua User"
+  // Muat ulang daftar file hanya saat Admin benar-benar mengubah filter "Semua User"
   useEffect(() => {
+    if (prevShowAllRef.current === showAllUsersForAdmin) return;
+    prevShowAllRef.current = showAllUsersForAdmin;
     if (!appAuthenticated || !isAdmin) return;
-    if (serverModeActive) {
-      void refreshServerFiles({ includeAll: showAllUsersForAdmin });
+    if (serverModeActiveRef.current) {
+      void refreshServerFilesRef.current({ includeAll: showAllUsersForAdmin });
     } else if (!needsAuth && getDriveAccessToken()) {
-      void refreshOAuthFiles();
+      void refreshOAuthFilesRef.current();
     }
-  }, [appAuthenticated, isAdmin, needsAuth, refreshOAuthFiles, refreshServerFiles, serverModeActive, showAllUsersForAdmin]);
+  }, [appAuthenticated, isAdmin, needsAuth, showAllUsersForAdmin]);
 
   const executeSaveToDrive = useCallback(
     async (options?: {

@@ -1,4 +1,4 @@
-import type { PatchBlock, ProposedFileEdit } from '../types';
+import type { FailedPatchBlockInfo, PatchBlock, ProposedFileEdit } from '../types';
 
 function parsePatchBlocksFromInner(inner: string): PatchBlock[] {
   const blocks: PatchBlock[] = [];
@@ -132,6 +132,7 @@ export interface ApplyPatchResult {
   appliedCount: number;
   failedCount: number;
   firstError?: string;
+  failedBlocks: FailedPatchBlockInfo[];
 }
 
 /**
@@ -146,6 +147,7 @@ export function applyPatchBlocksToContent(
   let appliedCount = 0;
   let failedCount = 0;
   let firstError: string | undefined;
+  const failedBlocks: FailedPatchBlockInfo[] = [];
 
   for (let idx = 0; idx < patches.length; idx++) {
     const patch = patches[idx];
@@ -158,8 +160,10 @@ export function applyPatchBlocksToContent(
         appliedCount++;
       } else {
         failedCount++;
+        const reason = `Blok patch #${idx + 1} memiliki bagian <search> kosong.`;
+        failedBlocks.push({ index: idx + 1, reason, search: searchNorm, replace: replaceNorm });
         if (!firstError) {
-          firstError = `Blok patch #${idx + 1} memiliki bagian <search> kosong.`;
+          firstError = reason;
         }
       }
       continue;
@@ -235,9 +239,11 @@ export function applyPatchBlocksToContent(
     }
 
     failedCount++;
+    const previewLine = searchNorm.split('\n').find((l) => l.trim())?.trim().slice(0, 60) || '';
+    const reason = `Blok patch #${idx + 1} tidak ditemukan di file${previewLine ? ` ("${previewLine}...")` : ''}.`;
+    failedBlocks.push({ index: idx + 1, reason, search: searchNorm, replace: replaceNorm });
     if (!firstError) {
-      const previewLine = searchNorm.split('\n').find((l) => l.trim())?.trim().slice(0, 60) || '';
-      firstError = `Blok patch #${idx + 1} tidak ditemukan di file${previewLine ? ` ("${previewLine}...")` : ''}.`;
+      firstError = reason;
     }
   }
 
@@ -246,41 +252,113 @@ export function applyPatchBlocksToContent(
     appliedCount,
     failedCount,
     firstError,
+    failedBlocks,
   };
 }
 
+function truncateSnippet(text: string, maxChars = 600): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}\n... (dipotong)`;
+}
+
 /**
- * Mendeteksi apakah output AI terpotong di tengah jalan (karena batas max_tokens atau tag/blok
- * tingkat-atas yang benar-benar belum ditutup).
- *
- * Menggunakan pemindaian per baris (line-anchored) supaya literal seperti `<search>`, `<replace>`,
- * `<file path="...">`, `<patch path="...">`, atau contoh ``` di dalam kode sumber (mis. fileParser.ts
- * atau README.md) maupun di dalam backtick inline tidak pernah memicu false positive "masih terpotong".
+ * Menyusun instruksi perbaikan patch yang spesifik dan presisi untuk dikirim ulang ke AI.
  */
-export function detectTruncatedOutput(content: string, finishReason?: string): boolean {
-  if (finishReason === 'length' || finishReason === 'max_tokens') {
-    return true;
+export function buildFixFailedPatchPrompt(
+  edit: ProposedFileEdit,
+  overrideFailedBlocks?: FailedPatchBlockInfo[]
+): string {
+  const blocks =
+    overrideFailedBlocks && overrideFailedBlocks.length > 0
+      ? overrideFailedBlocks
+      : edit.failedBlocks || [];
+
+  const headerLines = [
+    `Patch pada file \`${edit.path}\` gagal diterapkan${
+      edit.partialApplied && typeof edit.appliedPatchCount === 'number'
+        ? ` (${edit.appliedPatchCount} blok sudah berhasil diterapkan, ${blocks.length || edit.failedPatchCount || 1} blok gagal).`
+        : '.'
+    }`,
+    '',
+  ];
+
+  if (blocks.length > 0) {
+    headerLines.push('Detail blok patch yang gagal:');
+    for (const block of blocks) {
+      headerLines.push(`\n### Blok patch #${block.index}`);
+      headerLines.push(`Alasan: ${block.reason}`);
+      if (block.search.trim()) {
+        headerLines.push('Teks <search> yang dicari (tidak ditemukan):');
+        headerLines.push('```');
+        headerLines.push(truncateSnippet(block.search));
+        headerLines.push('```');
+      }
+      if (block.replace.trim()) {
+        headerLines.push('Perubahan <replace> yang diinginkan:');
+        headerLines.push('```');
+        headerLines.push(truncateSnippet(block.replace));
+        headerLines.push('```');
+      }
+    }
+  } else {
+    headerLines.push(`Alasan gagal: ${edit.applyError || 'Blok kode tidak cocok dengan isi file saat ini.'}`);
   }
-  if (!content.trim()) return false;
+
+  headerLines.push(
+    '',
+    'Instruksi perbaikan:',
+    `1. Gunakan isi terbaru file \`${edit.path}\` yang sudah dilampirkan (atau panggil \`<read_file path="${edit.path}" />\` jika perlu memastikan baris tertentu).`,
+    `2. Kirim ulang HANYA blok \`<patch path="${edit.path}">\` untuk memperbaiki blok yang gagal di atas${
+      edit.partialApplied ? ' (jangan ulangi blok yang sudah berhasil diterapkan)' : ''
+    }.`,
+    '3. Pastikan isi `<search>` sama persis dengan kode yang ada di file saat ini (termasuk indentasi dan 2–3 baris konteks di sekitar perubahan).'
+  );
+
+  return headerLines.join('\n');
+}
+
+export type TruncationReason =
+  | 'max_tokens'
+  | 'file'
+  | 'patch'
+  | 'search'
+  | 'replace'
+  | 'code_fence'
+  | null;
+
+/**
+ * Mengembalikan alasan spesifik mengapa output AI dianggap terpotong, atau `null` jika lengkap.
+ * Menggunakan pemindaian per baris agar literal di dalam blok `<file>` atau contoh kode tidak memicu
+ * false positive, namun tetap mengenali tag penutup yang menempel di baris yang sama
+ * (mis. `code</file>` atau `</replace></patch>`) dan mengabaikan tag self-closing (`<file ... />`).
+ */
+export function getTruncationReason(content: string, finishReason?: string): TruncationReason {
+  if (finishReason === 'length' || finishReason === 'max_tokens') {
+    return 'max_tokens';
+  }
+  if (!content.trim()) return null;
 
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const openFileRe = /^\s*<file\s+path=["'][^"']+["'][^>]*>\s*$/i;
-  const closeFileRe = /^\s*<\/file>\s*$/i;
+  const openFileSameLineCloseRe = /^\s*<file\s+path=["'][^"']+["'][^>]*>.*<\/file>/i;
+  const closeFileRe = /<\/file>/i;
   const openPatchRe = /^\s*<patch\s+path=["'][^"']+["'][^>]*>\s*$/i;
-  const closePatchRe = /^\s*<\/patch>\s*$/i;
-  const openSearchRe = /^\s*<search>\s*$/i;
-  const closeSearchRe = /^\s*<\/search>\s*$/i;
-  const openReplaceRe = /^\s*<replace>\s*$/i;
-  const closeReplaceRe = /^\s*<\/replace>\s*$/i;
-  const fenceRe = /^\s*```/;
+  const openPatchSameLineCloseRe = /^\s*<patch\s+path=["'][^"']+["'][^>]*>.*<\/patch>/i;
+  const closePatchRe = /<\/patch>/i;
+  const selfClosingRe = /\/>\s*$/;
+  const openSearchRe = /<search>/i;
+  const closeSearchRe = /<\/search>/i;
+  const openReplaceRe = /<replace>/i;
+  const closeReplaceRe = /<\/replace>/i;
+  const fenceStartRe = /^\s*```/;
 
   let inFile = false;
   let inPatch = false;
   let inSearch = false;
   let inReplace = false;
   let inCodeFence = false;
-  // Di dalam <file> (mis. README.md), ``` boleh saja muncul sebagai teks file;
-  // kita hanya melacak code fence markdown di luar blok <file>/<patch>.
+
   for (const line of lines) {
     if (inFile) {
       if (closeFileRe.test(line)) {
@@ -290,43 +368,68 @@ export function detectTruncatedOutput(content: string, finishReason?: string): b
     }
 
     if (inPatch) {
-      if (closePatchRe.test(line)) {
-        inPatch = false;
-        inSearch = false;
-        inReplace = false;
-      } else if (openSearchRe.test(line)) {
+      if (openSearchRe.test(line) && !closeSearchRe.test(line)) {
         inSearch = true;
       } else if (closeSearchRe.test(line)) {
         inSearch = false;
-      } else if (openReplaceRe.test(line)) {
+      }
+      if (openReplaceRe.test(line) && !closeReplaceRe.test(line)) {
         inReplace = true;
       } else if (closeReplaceRe.test(line)) {
+        inReplace = false;
+      }
+      if (closePatchRe.test(line)) {
+        inPatch = false;
+        inSearch = false;
         inReplace = false;
       }
       continue;
     }
 
     if (inCodeFence) {
-      if (fenceRe.test(line)) {
+      if (fenceStartRe.test(line) || /```\s*$/.test(line)) {
         inCodeFence = false;
       }
       continue;
     }
 
-    if (openFileRe.test(line)) {
+    if (openFileSameLineCloseRe.test(line)) {
+      continue;
+    }
+    if (openFileRe.test(line) && !selfClosingRe.test(line)) {
       inFile = true;
       continue;
     }
-    if (openPatchRe.test(line)) {
+    if (openPatchSameLineCloseRe.test(line)) {
+      continue;
+    }
+    if (openPatchRe.test(line) && !selfClosingRe.test(line)) {
       inPatch = true;
       continue;
     }
-    if (fenceRe.test(line)) {
-      inCodeFence = true;
+    if (fenceStartRe.test(line)) {
+      const rest = line.replace(/^\s*```/, '');
+      // Abaikan code fence satu baris seperti ```contoh```
+      if (!/```/.test(rest)) {
+        inCodeFence = true;
+      }
     }
   }
 
-  return inFile || inPatch || inSearch || inReplace || inCodeFence;
+  if (inReplace) return 'replace';
+  if (inSearch) return 'search';
+  if (inPatch) return 'patch';
+  if (inFile) return 'file';
+  if (inCodeFence) return 'code_fence';
+  return null;
+}
+
+/**
+ * Mendeteksi apakah output AI terpotong di tengah jalan (karena batas max_tokens atau tag/blok
+ * tingkat-atas yang benar-benar belum ditutup).
+ */
+export function detectTruncatedOutput(content: string, finishReason?: string): boolean {
+  return getTruncationReason(content, finishReason) !== null;
 }
 
 /**

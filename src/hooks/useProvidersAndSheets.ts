@@ -644,6 +644,9 @@ export function useProvidersAndSheets({
     [activeProviderId, applyActiveProviderToConfig, pushToast, syncBaseline]
   );
 
+  const handleLoadSheetRef = useRef(handleLoadSheet);
+  handleLoadSheetRef.current = handleLoadSheet;
+
   // Muat status Secrets & Database Google Sheets Global setelah login berhasil
   useEffect(() => {
     if (!appAuthenticated) {
@@ -656,10 +659,16 @@ export function useProvidersAndSheets({
     getGlobalSheetsStatus()
       .then((status) => {
         if (!active) return;
-        setGlobalSheetsStatus(status);
+        setGlobalSheetsStatus((prev) =>
+          prev.configured === status.configured &&
+          prev.spreadsheetId === status.spreadsheetId &&
+          prev.missingEnv.join(',') === status.missingEnv.join(',')
+            ? prev
+            : status
+        );
         if (status.configured && !hasAutoLoadedSheetRef.current) {
           hasAutoLoadedSheetRef.current = true;
-          void handleLoadSheet(true);
+          void handleLoadSheetRef.current(true);
         }
       })
       .catch(() => {});
@@ -667,7 +676,7 @@ export function useProvidersAndSheets({
     return () => {
       active = false;
     };
-  }, [appAuthenticated, refreshConfiguredSecrets, handleLoadSheet]);
+  }, [appAuthenticated, refreshConfiguredSecrets]);
 
   const handleSaveSpreadsheetId = async (rawId: string): Promise<void> => {
     if (!isAdmin) return;

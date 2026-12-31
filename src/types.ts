@@ -18,6 +18,13 @@ export interface PatchBlock {
   replace: string;
 }
 
+export interface FailedPatchBlockInfo {
+  index: number;
+  reason: string;
+  search: string;
+  replace: string;
+}
+
 export interface ProposedFileEdit {
   id: string;
   path: string;
@@ -25,6 +32,11 @@ export interface ProposedFileEdit {
   action: 'upsert' | 'patch' | 'delete';
   patches?: PatchBlock[];
   applied?: boolean;
+  partialApplied?: boolean;
+  appliedPatchCount?: number;
+  failedPatchCount?: number;
+  failedBlocks?: FailedPatchBlockInfo[];
+  applyError?: string;
 }
 
 export interface ChatMessage {

@@ -9,7 +9,7 @@
  * - useChatStream (streaming chat, Sandbox <read_file>, Memori Lv.3, proposed edits)
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SettingsTab } from './types';
 import {
   buildOpenRouterPayload,
@@ -143,6 +143,7 @@ export default function App() {
   const handleApplyPreviewEdit = useCallback(
     (edit: Parameters<typeof workspace.applyEditToWorkspace>[0]) => {
       const res = workspace.applyEditToWorkspace(edit);
+      chat.syncProposedEditResult(edit.id, res);
       if (!res.ok) {
         pushToast({
           type: 'error',
@@ -152,17 +153,18 @@ export default function App() {
         return;
       }
       workspace.setPreviewEdit(null);
+      const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
       pushToast({
-        type: res.failedPatches ? 'info' : 'success',
-        title: res.failedPatches
-          ? `Sebagian patch diterapkan ke ${edit.path}`
+        type: isPartial ? 'error' : 'success',
+        title: isPartial
+          ? `Sebagian patch gagal di ${edit.path}`
           : `Perubahan diterapkan ke ${edit.path}`,
-        detail: res.failedPatches
-          ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok.`
+        detail: isPartial
+          ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek Diff'}).`
           : undefined,
       });
     },
-    [workspace.applyEditToWorkspace, workspace.setPreviewEdit, pushToast]
+    [workspace.applyEditToWorkspace, workspace.setPreviewEdit, chat.syncProposedEditResult, pushToast]
   );
 
   const handleSnapshotMemory = useCallback(() => {
@@ -608,6 +610,7 @@ export default function App() {
           onPreviewProposedEdit={chat.handlePreviewProposedEdit}
           onApplyProposedEdit={chat.handleApplyProposedEdit}
           onApplyAllEdits={chat.handleApplyAllEdits}
+          onRequestAiFixPatch={chat.handleRequestAiFixPatch}
           driveConnected={driveChat.driveConnected}
           driveMode={driveChat.driveMode}
           driveOwnerLabel={auth.appUser ? `@${auth.appUser.username} · ${auth.appUser.role}` : undefined}
@@ -633,6 +636,8 @@ export default function App() {
                 previewEdit={workspace.previewEdit}
                 onClearPreviewEdit={handleClearPreviewEdit}
                 onApplyPreviewEdit={handleApplyPreviewEdit}
+                onRequestAiFixPatch={chat.handleRequestAiFixPatch}
+                isStreaming={chat.isStreaming}
                 isAttached={
                   workspace.activeFilePath
                     ? workspace.attachedPaths.includes(workspace.activeFilePath)

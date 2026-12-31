@@ -12,6 +12,7 @@ import {
   FileText,
   FolderTree,
   KeyRound,
+  Loader2,
   Paperclip,
   Play,
   RotateCcw,
@@ -68,6 +69,7 @@ interface ChatPanelProps {
   onPreviewProposedEdit: (edit: ProposedFileEdit) => void;
   onApplyProposedEdit: (messageId: string, edit: ProposedFileEdit) => void;
   onApplyAllEdits: (messageId: string, edits: ProposedFileEdit[]) => void;
+  onRequestAiFixPatch: (edit: ProposedFileEdit) => void;
   driveConnected: boolean;
   driveMode?: 'server-sa' | 'oauth';
   driveOwnerLabel?: string;
@@ -97,6 +99,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const [prdPreset, setPrdPreset] = useState<PromptPreset | null>(null);
   const [expandedPayloadId, setExpandedPayloadId] = useState<string | null>(null);
   const [expandedReasoningId, setExpandedReasoningId] = useState<string | null>(null);
+  const [collapsedStreamingReasoningId, setCollapsedStreamingReasoningId] = useState<string | null>(null);
   const [expandedUserFilesId, setExpandedUserFilesId] = useState<string | null>(null);
   const [showAllAttachments, setShowAllAttachments] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -407,9 +410,13 @@ export function ChatPanel(props: ChatPanelProps) {
               const edits = msg.proposedEdits || [];
               const unappliedCount = edits.filter((e) => !e.applied).length;
               const isPayloadOpen = expandedPayloadId === msg.id;
-              const isReasoningOpen = expandedReasoningId === msg.id;
               const isUserFilesOpen = expandedUserFilesId === msg.id;
               const isActiveStreamingMsg = props.isStreaming && msg.id === lastMessageId && !isUser;
+              const isReasoningOpen =
+                expandedReasoningId === msg.id ||
+                (isActiveStreamingMsg &&
+                  Boolean(msg.reasoningContent) &&
+                  collapsedStreamingReasoningId !== msg.id);
               const prevMsg = msgIdx > 0 ? props.messages[msgIdx - 1] : null;
               const canRetry = Boolean(
                 (msg.error || msg.truncated) &&
@@ -482,11 +489,26 @@ export function ChatPanel(props: ChatPanelProps) {
                           {msg.reasoningContent && (
                             <button
                               type="button"
-                              onClick={() =>
-                                setExpandedReasoningId(isReasoningOpen ? null : msg.id)
-                              }
-                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300 whitespace-nowrap"
+                              onClick={() => {
+                                if (isActiveStreamingMsg) {
+                                  if (isReasoningOpen) {
+                                    setCollapsedStreamingReasoningId(msg.id);
+                                    if (expandedReasoningId === msg.id) setExpandedReasoningId(null);
+                                  } else {
+                                    setCollapsedStreamingReasoningId(null);
+                                    setExpandedReasoningId(msg.id);
+                                  }
+                                } else {
+                                  setExpandedReasoningId(isReasoningOpen ? null : msg.id);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300 whitespace-nowrap"
                             >
+                              {isActiveStreamingMsg ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-indigo-600 dark:text-indigo-400" />
+                              ) : (
+                                <Brain className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                              )}
                               Penalaran
                               {isReasoningOpen ? (
                                 <ChevronUp className="h-3 w-3" />
@@ -538,9 +560,23 @@ export function ChatPanel(props: ChatPanelProps) {
                       )}
 
                       {isReasoningOpen && msg.reasoningContent && (
-                        <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
-                          {msg.reasoningContent}
-                        </pre>
+                        <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
+                          <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                            {isActiveStreamingMsg ? (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+                            ) : (
+                              <Brain className="h-3 w-3 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                            )}
+                            <span>
+                              {isActiveStreamingMsg
+                                ? 'Proses penalaran berjalan (riwayat putaran sebelumnya tetap ditampilkan)'
+                                : 'Riwayat penalaran AI'}
+                            </span>
+                          </div>
+                          <pre className="max-h-56 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                            {msg.reasoningContent}
+                          </pre>
+                        </div>
                       )}
 
                       {isPureError ? (
@@ -613,11 +649,22 @@ export function ChatPanel(props: ChatPanelProps) {
                         </div>
                       ) : isActiveStreamingMsg ? (
                         <div className="space-y-1.5">
-                          <p className="text-[13.5px] text-slate-500 dark:text-slate-400">
-                            {msg.reasoningContent
-                              ? `Model sedang menganalisis (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
-                              : `Menunggu respons dari model (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`}
-                          </p>
+                          <div className="flex items-center gap-2.5 text-[13.5px] text-slate-600 dark:text-slate-300">
+                            <span
+                              className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center"
+                              aria-hidden="true"
+                            >
+                              <span className="absolute inset-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600 dark:border-indigo-900 dark:border-t-indigo-400" />
+                              <Brain className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                            </span>
+                            <span>
+                              {msg.sandboxReadFiles && msg.sandboxReadFiles.length > 0
+                                ? `Melanjutkan penalaran setelah membaca ${msg.sandboxReadFiles.length} item (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
+                                : msg.reasoningContent
+                                ? `AI sedang melakukan penalaran (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
+                                : `Menunggu respons dari model (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`}
+                            </span>
+                          </div>
                           {elapsedSec >= 15 && cu.totalTokens > 50_000 && (
                             <p className="text-[12px] text-amber-600 dark:text-amber-400">
                               Payload ~{formatTokenCount(cu.totalTokens)} token sedang diproses provider. Jika terlalu lama, klik Stop lalu gunakan Mode Sandbox Ringan atau edit parsial.
@@ -682,17 +729,66 @@ export function ChatPanel(props: ChatPanelProps) {
                                     <FileDiff className="h-3 w-3" /> Diff
                                   </button>
                                   {edit.applied ? (
-                                    <span className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium text-emerald-600 dark:text-emerald-400">
-                                      <Check className="h-3 w-3" /> Diterapkan
-                                    </span>
+                                    edit.partialApplied ? (
+                                      <>
+                                        <span
+                                          title={
+                                            edit.applyError ||
+                                            'Sebagian blok patch tidak cocok dan perlu diperiksa di Diff.'
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-1 text-[11.5px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 whitespace-nowrap"
+                                        >
+                                          <AlertTriangle className="h-3 w-3" />
+                                          Sebagian ({edit.appliedPatchCount ?? 0}/
+                                          {(edit.appliedPatchCount ?? 0) + (edit.failedPatchCount ?? 0)})
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={props.isStreaming}
+                                          onClick={() => props.onRequestAiFixPatch(edit)}
+                                          title="Kirim detail blok yang gagal ke AI agar diperbaiki ulang"
+                                          className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/60 whitespace-nowrap"
+                                        >
+                                          <Sparkles className="h-3 w-3" />
+                                          Minta AI Perbaiki
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                                        <Check className="h-3 w-3" /> Diterapkan
+                                      </span>
+                                    )
                                   ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => props.onApplyProposedEdit(msg.id, edit)}
-                                      className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
-                                    >
-                                      Terapkan
-                                    </button>
+                                    <>
+                                      {edit.applyError && (
+                                        <>
+                                          <span
+                                            title={edit.applyError}
+                                            className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 whitespace-nowrap"
+                                          >
+                                            <AlertTriangle className="h-3 w-3" />
+                                            Gagal
+                                          </span>
+                                          <button
+                                            type="button"
+                                            disabled={props.isStreaming}
+                                            onClick={() => props.onRequestAiFixPatch(edit)}
+                                            title="Kirim detail blok yang gagal ke AI agar diperbaiki ulang"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60 whitespace-nowrap"
+                                          >
+                                            <Sparkles className="h-3 w-3" />
+                                            Minta AI Perbaiki
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => props.onApplyProposedEdit(msg.id, edit)}
+                                        className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
+                                      >
+                                        {edit.applyError ? 'Coba Lagi' : 'Terapkan'}
+                                      </button>
+                                    </>
                                   )}
                                 </div>
                               </div>

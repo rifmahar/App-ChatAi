@@ -3,10 +3,11 @@
  * loop pembacaan file Sandbox (<read_file>), kelanjutan respons terpotong,
  * penyimpanan catatan memori Lv.3, serta penerapan edit penuh/parsial.
  */
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import type {
   ChatMessage,
+  FailedPatchBlockInfo,
   OpenRouterConfig,
   ProposedFileEdit,
   SettingsTab,
@@ -26,11 +27,12 @@ import {
   StreamPartialError,
 } from '../lib/api';
 import {
-  detectTruncatedOutput,
+  buildFixFailedPatchPrompt,
   extractMemoryNotes,
   extractProposedEdits,
   extractReadFileRequestsDetailed,
   extractSearchCodeRequests,
+  getTruncationReason,
   stitchContinuedOutput,
 } from '../lib/fileParser';
 import type { PushToastFn } from './useToasts';
@@ -63,6 +65,7 @@ export interface ApplyWorkspaceEditResult {
   error?: string;
   appliedPatches?: number;
   failedPatches?: number;
+  failedBlocks?: FailedPatchBlockInfo[];
 }
 
 export interface UseChatStreamOptions {
@@ -134,7 +137,8 @@ export function useChatStream({
     assistantId: string,
     built: { payload: any; customHeaders: Record<string, string> },
     timeoutSec: number,
-    onChunk: (delta: string) => void
+    onChunk: (delta: string) => void,
+    onReasoningDelta?: (delta: string) => void
   ): Promise<Awaited<ReturnType<typeof sendOpenRouterPayload>>> => {
     return sendOpenRouterPayload(
       config.apiKey.trim(),
@@ -144,6 +148,10 @@ export function useChatStream({
       {
         signal: abortRef.current!.signal,
         onReasoning: (delta) => {
+          if (onReasoningDelta) {
+            onReasoningDelta(delta);
+            return;
+          }
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -168,9 +176,10 @@ export function useChatStream({
       baseContent?: string;
       prevAppliedKeys?: Set<string>;
       sandboxReadFiles?: string[];
+      accumulatedReasoning?: string;
     }
   ) => {
-    const { baseContent = '', prevAppliedKeys, sandboxReadFiles } = opts;
+    const { baseContent = '', prevAppliedKeys, sandboxReadFiles, accumulatedReasoning } = opts;
     const isContinuation = Boolean(baseContent);
     const finalRaw = isContinuation ? stitchContinuedOutput(baseContent, result.content) : result.content;
     const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalRaw);
@@ -182,11 +191,25 @@ export function useChatStream({
     // Pada mode lanjutan, result.content hanyalah potongan ekor (mis. penutup </file> atau ``` saja),
     // sehingga result.truncated dari chunk mentah sering false-positive. Evaluasi ulang dari
     // cleanContent yang sudah dijahit utuh + finishReason.
+    const truncationReason = getTruncationReason(cleanContent, result.finishReason);
     const isTruncated = isContinuation
-      ? result.finishReason === 'length' ||
-        result.finishReason === 'max_tokens' ||
-        detectTruncatedOutput(cleanContent, result.finishReason)
-      : Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
+      ? truncationReason !== null
+      : Boolean(result.truncated) || truncationReason !== null;
+    const truncationLabelMap: Record<NonNullable<typeof truncationReason>, string> = {
+      max_tokens: 'batas max output token',
+      file: 'tag <file> belum ditutup dengan </file>',
+      patch: 'tag <patch> belum ditutup dengan </patch>',
+      search: 'tag <search> belum ditutup dengan </search>',
+      replace: 'tag <replace> belum ditutup dengan </replace>',
+      code_fence: 'blok kode markdown (```) belum ditutup',
+    };
+    const truncationDetail = isTruncated
+      ? truncationReason
+        ? isContinuation
+          ? `Respons lanjutan masih belum selesai (${truncationLabelMap[truncationReason]}). Klik "Lanjutkan Respons" untuk menutupnya, atau "Sudah Lengkap" jika seluruh hasil sudah sesuai.`
+          : `Respons terpotong karena ${truncationLabelMap[truncationReason]}.`
+        : 'Respons terpotong karena batas max output token atau tag perubahan belum selesai.'
+      : undefined;
 
     setMessages((prev) =>
       prev.map((m) =>
@@ -194,11 +217,14 @@ export function useChatStream({
           ? {
               ...m,
               content: displayContent,
-              reasoningContent: result.reasoning
-                ? isContinuation
-                  ? `${m.reasoningContent ? `${m.reasoningContent}\n` : ''}${result.reasoning}`
+              reasoningContent:
+                accumulatedReasoning && accumulatedReasoning.trim()
+                  ? accumulatedReasoning
                   : result.reasoning
-                : m.reasoningContent,
+                  ? isContinuation
+                    ? `${m.reasoningContent ? `${m.reasoningContent}\n` : ''}${result.reasoning}`
+                    : result.reasoning
+                  : m.reasoningContent,
               savedMemoryNotes:
                 newlySavedNotes.length > 0
                   ? isContinuation
@@ -209,11 +235,7 @@ export function useChatStream({
               finishReason: result.finishReason,
               truncated: isTruncated,
               error: false,
-              errorDetail: isTruncated
-                ? isContinuation
-                  ? 'Respons lanjutan masih terpotong. Klik "Lanjutkan Respons" lagi untuk menyambung.'
-                  : 'Respons terpotong karena batas max output token atau tag perubahan belum selesai.'
-                : undefined,
+              errorDetail: truncationDetail,
               usage: result.usage || m.usage,
               proposedEdits,
               sandboxReadFiles:
@@ -299,8 +321,10 @@ export function useChatStream({
             ...m,
             content: toDisplayContent(merged || m.content),
             reasoningContent:
-              err instanceof StreamPartialError
-                ? err.partialReasoning || m.reasoningContent
+              err instanceof StreamPartialError && err.partialReasoning
+                ? m.reasoningContent && !m.reasoningContent.endsWith(err.partialReasoning)
+                  ? `${m.reasoningContent}${err.partialReasoning}`
+                  : m.reasoningContent || err.partialReasoning
                 : m.reasoningContent,
             model: err instanceof StreamPartialError ? err.model || m.model : m.model,
             usage: err instanceof StreamPartialError ? err.usage || m.usage : m.usage,
@@ -396,6 +420,8 @@ export function useChatStream({
     let currentPromptText = text;
     let currentBuilt = built;
     let forceWrapUpNextRound = false;
+    let accumulatedReasoning = '';
+    let lastRoundLoadedLabel = '';
 
     const isSandboxBuilder = config.sandboxIndexMode !== false && config.mode === 'builder';
     const budget = computeDynamicSandboxBudget(config, modelContextLimit);
@@ -428,13 +454,20 @@ export function useChatStream({
           if (currentBuilt.error) {
             throw new Error(currentBuilt.error);
           }
+          const roundHeader = `--- Putaran ${round + 1}${
+            lastRoundLoadedLabel ? ` · Membaca: ${lastRoundLoadedLabel}` : ''
+          } ---`;
+          accumulatedReasoning = accumulatedReasoning.trim()
+            ? `${accumulatedReasoning.trimEnd()}\n\n${roundHeader}\n`
+            : `${roundHeader}\n`;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
                 ? {
                     ...m,
                     content: '',
-                    reasoningContent: '',
+                    // Pertahankan seluruh penalaran dari putaran sebelumnya agar hasil file 1 tidak hilang.
+                    reasoningContent: accumulatedReasoning,
                     sandboxReadFiles: Array.from(sandboxReadSet),
                     rawPayloadPreview: createCompactPayloadPreview(currentBuilt.payload),
                   }
@@ -443,11 +476,40 @@ export function useChatStream({
           );
         }
 
-        const result = await streamPayload(assistantId, currentBuilt, timeoutSec, (delta) => {
+        let roundReasoning = '';
+        const result = await streamPayload(
+          assistantId,
+          currentBuilt,
+          timeoutSec,
+          (delta) => {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
+            );
+          },
+          (delta) => {
+            roundReasoning += delta;
+            const combinedReasoning = accumulatedReasoning + roundReasoning;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, reasoningContent: combinedReasoning } : m
+              )
+            );
+          }
+        );
+
+        // Simpan penalaran putaran ini (mendukung streaming maupun non-streaming).
+        if (roundReasoning.trim()) {
+          accumulatedReasoning += roundReasoning;
+        } else if (result.reasoning?.trim()) {
+          accumulatedReasoning = accumulatedReasoning
+            ? `${accumulatedReasoning}${result.reasoning}`
+            : result.reasoning;
           setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, reasoningContent: accumulatedReasoning } : m
+            )
           );
-        });
+        }
 
         if (!isSandboxBuilder || forceWrapUpNextRound) {
           finalResult = result;
@@ -547,6 +609,31 @@ export function useChatStream({
         }
 
         const totalLoadedThisRound = ranSearches.length + loadedSlices.length + pathsToAdd.length;
+        const roundLoadedItems = [...pathsToAdd, ...loadedSlices, ...ranSearches];
+        lastRoundLoadedLabel =
+          roundLoadedItems.length > 0
+            ? roundLoadedItems.slice(0, 3).join(', ') +
+              (roundLoadedItems.length > 3 ? ` +${roundLoadedItems.length - 3}` : '')
+            : '';
+        // Jika putaran ini tidak menghasilkan reasoning teks, catat ringkasan langkah ke riwayat penalaran
+        // agar transisi baca file tetap terlihat jelas.
+        if (!roundReasoning.trim() && !result.reasoning?.trim() && lastRoundLoadedLabel) {
+          const autoNote = `Membaca ${lastRoundLoadedLabel}...`;
+          accumulatedReasoning = accumulatedReasoning.trim()
+            ? `${accumulatedReasoning.trimEnd()}\n${autoNote}`
+            : autoNote;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    reasoningContent: accumulatedReasoning,
+                    sandboxReadFiles: Array.from(sandboxReadSet),
+                  }
+                : m
+            )
+          );
+        }
         const isLastToolRound = round >= maxRounds - 2;
         const hitHardBudget = totalLoadedThisRound === 0 && skippedPaths.length > 0;
 
@@ -613,6 +700,7 @@ export function useChatStream({
       if (finalResult) {
         processStreamResult(finalResult, assistantId, {
           sandboxReadFiles: Array.from(sandboxReadSet),
+          accumulatedReasoning,
         });
       }
     } catch (err) {
@@ -749,9 +837,49 @@ export function useChatStream({
     void handleSendMessage(promptText, cleanedHistory, retryAttached);
   };
 
+  const syncProposedEditResult = (
+    editId: string,
+    res: ApplyWorkspaceEditResult
+  ): void => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.proposedEdits?.some((e) => e.id === editId)
+          ? {
+              ...m,
+              proposedEdits: m.proposedEdits.map((e) => {
+                if (e.id !== editId) return e;
+                if (!res.ok) {
+                  return {
+                    ...e,
+                    applied: false,
+                    partialApplied: false,
+                    appliedPatchCount: res.appliedPatches ?? 0,
+                    failedPatchCount: res.failedPatches,
+                    failedBlocks: res.failedBlocks,
+                    applyError: res.error || 'Blok kode tidak cocok dengan isi file saat ini.',
+                  };
+                }
+                const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
+                return {
+                  ...e,
+                  applied: true,
+                  partialApplied: isPartial,
+                  appliedPatchCount: res.appliedPatches,
+                  failedPatchCount: res.failedPatches ?? 0,
+                  failedBlocks: isPartial ? res.failedBlocks : undefined,
+                  applyError: isPartial ? res.error : undefined,
+                };
+              }),
+            }
+          : m
+      )
+    );
+  };
+
   const handleApplyProposedEdit = (messageId: string, edit: ProposedFileEdit): void => {
     const res = applyEditToWorkspace(edit);
     if (!res.ok) {
+      syncProposedEditResult(edit.id, res);
       pushToast({
         type: 'error',
         title: `Gagal menerapkan ke ${edit.path}`,
@@ -759,13 +887,24 @@ export function useChatStream({
       });
       return;
     }
+    const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
     setMessages((prev) =>
       prev.map((m) =>
         m.id === messageId
           ? {
               ...m,
               proposedEdits: m.proposedEdits?.map((e) =>
-                e.id === edit.id ? { ...e, applied: true } : e
+                e.id === edit.id
+                  ? {
+                      ...e,
+                      applied: true,
+                      partialApplied: isPartial,
+                      appliedPatchCount: res.appliedPatches,
+                      failedPatchCount: res.failedPatches ?? 0,
+                      failedBlocks: isPartial ? res.failedBlocks : undefined,
+                      applyError: isPartial ? res.error : undefined,
+                    }
+                  : e
               ),
             }
           : m
@@ -773,10 +912,10 @@ export function useChatStream({
     );
     setPreviewEdit(null);
     onOpenEditorTab('diff');
-    if (res.failedPatches && res.failedPatches > 0) {
+    if (isPartial) {
       pushToast({
-        type: 'info',
-        title: `Sebagian patch diterapkan ke ${edit.path}`,
+        type: 'error',
+        title: `Sebagian patch gagal di ${edit.path}`,
         detail: `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek Diff'}).`,
       });
     } else {
@@ -794,15 +933,20 @@ export function useChatStream({
   const handleApplyAllEdits = (messageId: string, edits: ProposedFileEdit[]): void => {
     const pending = edits.filter((e) => !e.applied);
     if (pending.length === 0) return; // Tidak ada yang perlu diterapkan; hindari toast "0 file berhasil".
-    const appliedIds = new Set<string>();
+    const resultById = new Map<string, ApplyWorkspaceEditResult>();
+    let fullCount = 0;
+    const partialPaths: string[] = [];
     const failedPaths: string[] = [];
 
     for (const edit of pending) {
       const res = applyEditToWorkspace(edit);
-      if (res.ok) {
-        appliedIds.add(edit.id);
-      } else {
+      resultById.set(edit.id, res);
+      if (!res.ok) {
         failedPaths.push(edit.path);
+      } else if (res.failedPatches && res.failedPatches > 0) {
+        partialPaths.push(`${edit.path} (${res.failedPatches} gagal)`);
+      } else {
+        fullCount++;
       }
     }
 
@@ -811,27 +955,52 @@ export function useChatStream({
         m.id === messageId
           ? {
               ...m,
-              proposedEdits: m.proposedEdits?.map((e) =>
-                appliedIds.has(e.id) ? { ...e, applied: true } : e
-              ),
+              proposedEdits: m.proposedEdits?.map((e) => {
+                const res = resultById.get(e.id);
+                if (!res) return e;
+                if (!res.ok) {
+                  return {
+                    ...e,
+                    applied: false,
+                    partialApplied: false,
+                    appliedPatchCount: res.appliedPatches ?? 0,
+                    failedPatchCount: res.failedPatches,
+                    failedBlocks: res.failedBlocks,
+                    applyError: res.error || 'Blok kode tidak cocok dengan isi file saat ini.',
+                  };
+                }
+                const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
+                return {
+                  ...e,
+                  applied: true,
+                  partialApplied: isPartial,
+                  appliedPatchCount: res.appliedPatches,
+                  failedPatchCount: res.failedPatches ?? 0,
+                  failedBlocks: isPartial ? res.failedBlocks : undefined,
+                  applyError: isPartial ? res.error : undefined,
+                };
+              }),
             }
           : m
       )
     );
     setPreviewEdit(null);
-    if (appliedIds.size > 0) {
+    if (fullCount > 0 || partialPaths.length > 0) {
       onOpenEditorTab('diff');
     }
-    if (failedPaths.length > 0) {
+    if (failedPaths.length > 0 || partialPaths.length > 0) {
+      const parts: string[] = [];
+      if (partialPaths.length > 0) parts.push(`Sebagian gagal: ${partialPaths.join(', ')}`);
+      if (failedPaths.length > 0) parts.push(`Gagal cocok: ${failedPaths.join(', ')}`);
       pushToast({
         type: 'error',
-        title: `${appliedIds.size} diterapkan, ${failedPaths.length} gagal cocok`,
-        detail: `Periksa patch pada: ${failedPaths.join(', ')}`,
+        title: `${fullCount} sukses penuh, ${partialPaths.length} sebagian, ${failedPaths.length} gagal`,
+        detail: parts.join(' · '),
       });
     } else {
       pushToast({
         type: 'success',
-        title: `${appliedIds.size} file berhasil diterapkan`,
+        title: `${fullCount} file berhasil diterapkan`,
       });
     }
   };
@@ -851,13 +1020,27 @@ export function useChatStream({
     );
   };
 
-  const clearMessages = (): void => {
-    setMessages([]);
+  const handleRequestAiFixPatch = (
+    edit: ProposedFileEdit,
+    liveFailedBlocks?: FailedPatchBlockInfo[]
+  ): void => {
+    if (isStreaming) return;
+    const prompt = buildFixFailedPatchPrompt(edit, liveFailedBlocks);
+    const hasFile = files.some((f) => !f.deleted && f.path === edit.path);
+    const nextAttached = hasFile
+      ? Array.from(new Set([...attachedPaths, edit.path]))
+      : attachedPaths;
+    setPreviewEdit(null);
+    void handleSendMessage(prompt, undefined, nextAttached);
   };
 
-  const replaceMessages = (nextMessages: ChatMessage[]): void => {
+  const clearMessages = useCallback((): void => {
+    setMessages([]);
+  }, []);
+
+  const replaceMessages = useCallback((nextMessages: ChatMessage[]): void => {
     setMessages(Array.isArray(nextMessages) ? nextMessages : []);
-  };
+  }, []);
 
   return {
     messages,
@@ -872,6 +1055,8 @@ export function useChatStream({
     handleApplyProposedEdit,
     handleApplyAllEdits,
     handlePreviewProposedEdit,
+    handleRequestAiFixPatch,
+    syncProposedEditResult,
     clearMessages,
     replaceMessages,
   };

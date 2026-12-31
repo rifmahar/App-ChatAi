@@ -4,10 +4,11 @@ import {
   FileDiff,
   Paperclip,
   RotateCcw,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import type { ProposedFileEdit, WorkspaceFile } from '../types';
+import type { FailedPatchBlockInfo, ProposedFileEdit, WorkspaceFile } from '../types';
 import { computeLineDiff, detectLanguageFromPath } from '../lib/diff';
 import { applyPatchBlocksToContent } from '../lib/fileParser';
 
@@ -18,6 +19,11 @@ interface EditorAndDiffPanelProps {
   previewEdit: ProposedFileEdit | null;
   onClearPreviewEdit: () => void;
   onApplyPreviewEdit: (edit: ProposedFileEdit) => void;
+  onRequestAiFixPatch: (
+    edit: ProposedFileEdit,
+    liveFailedBlocks?: FailedPatchBlockInfo[]
+  ) => void;
+  isStreaming: boolean;
   isAttached: boolean;
   onToggleAttach: (path: string) => void;
   onUpdateFileContent: (path: string, content: string) => void;
@@ -31,6 +37,31 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
     if (props.previewEdit) {
       const oldText =
         props.activeFile?.path === props.previewEdit.path ? props.activeFile.content : '';
+      // Jika usulan ini sudah diterapkan (penuh atau sebagian), jangan simulasikan ulang <search>
+      // terhadap isi file terbaru karena teks <search> sudah diganti — tampilkan diff aktual file.
+      if (props.previewEdit.applied) {
+        const baseText =
+          props.activeFile?.path === props.previewEdit.path
+            ? props.activeFile.baseContent ?? ''
+            : '';
+        const newText =
+          props.activeFile?.path === props.previewEdit.path && !props.activeFile.deleted
+            ? props.activeFile.content
+            : '';
+        return {
+          path: props.previewEdit.path,
+          oldText: baseText,
+          newText,
+          isProposed: true,
+          isAlreadyApplied: true,
+          isPartialApplied: Boolean(props.previewEdit.partialApplied),
+          isPatch: props.previewEdit.action === 'patch',
+          patchAppliedCount: props.previewEdit.appliedPatchCount ?? 0,
+          patchFailedCount: props.previewEdit.failedPatchCount ?? 0,
+          patchError: props.previewEdit.applyError,
+          patchFailedBlocks: props.previewEdit.failedBlocks || [],
+        };
+      }
       if (props.previewEdit.action === 'patch') {
         const patchResult = applyPatchBlocksToContent(
           oldText,
@@ -41,10 +72,13 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
           oldText,
           newText: patchResult.content,
           isProposed: true,
+          isAlreadyApplied: false,
+          isPartialApplied: false,
           isPatch: true,
           patchAppliedCount: patchResult.appliedCount,
           patchFailedCount: patchResult.failedCount,
           patchError: patchResult.firstError,
+          patchFailedBlocks: patchResult.failedBlocks,
         };
       }
       return {
@@ -52,10 +86,13 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
         oldText,
         newText: props.previewEdit.action === 'delete' ? '' : props.previewEdit.content,
         isProposed: true,
+        isAlreadyApplied: false,
+        isPartialApplied: false,
         isPatch: false,
         patchAppliedCount: 0,
         patchFailedCount: 0,
         patchError: undefined as string | undefined,
+        patchFailedBlocks: [] as FailedPatchBlockInfo[],
       };
     }
     if (!props.activeFile) return null;
@@ -64,10 +101,13 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
       oldText: props.activeFile.baseContent ?? '',
       newText: props.activeFile.deleted ? '' : props.activeFile.content,
       isProposed: false,
+      isAlreadyApplied: false,
+      isPartialApplied: false,
       isPatch: false,
       patchAppliedCount: 0,
       patchFailedCount: 0,
       patchError: undefined as string | undefined,
+      patchFailedBlocks: [] as FailedPatchBlockInfo[],
     };
   }, [props.previewEdit, props.activeFile]);
 
@@ -242,9 +282,13 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                     <span>
                       {diffTarget.isProposed
-                        ? diffTarget.isPatch
-                          ? `Pratinjau patch parsial (${diffTarget.patchAppliedCount} blok cocok)`
-                          : 'Pratinjau usulan AI vs file lokal'
+                        ? diffTarget.isAlreadyApplied
+                          ? diffTarget.isPartialApplied
+                            ? `Sudah diterapkan sebagian (${diffTarget.patchAppliedCount} cocok, ${diffTarget.patchFailedCount} gagal) · base vs file lokal`
+                            : 'Sudah diterapkan · snapshot remote vs file lokal'
+                          : diffTarget.isPatch
+                            ? `Pratinjau patch parsial (${diffTarget.patchAppliedCount} blok cocok)`
+                            : 'Pratinjau usulan AI vs file lokal'
                         : 'Snapshot remote vs file lokal'}
                     </span>
                     <span>·</span>
@@ -265,21 +309,66 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
                     >
                       Tutup
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onApplyPreviewEdit(props.previewEdit!)}
-                      className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500"
-                    >
-                      Terapkan Perubahan
-                    </button>
+                    {diffTarget.isAlreadyApplied ? (
+                      <span
+                        className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium ${
+                          diffTarget.isPartialApplied
+                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                            : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        }`}
+                      >
+                        {diffTarget.isPartialApplied ? 'Diterapkan Sebagian' : 'Sudah Diterapkan'}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => props.onApplyPreviewEdit(props.previewEdit!)}
+                        disabled={diffTarget.isPatch && diffTarget.patchAppliedCount === 0}
+                        title={
+                          diffTarget.isPatch && diffTarget.patchAppliedCount === 0
+                            ? 'Tidak ada blok patch yang cocok dengan isi file saat ini'
+                            : undefined
+                        }
+                        className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-indigo-500"
+                      >
+                        Terapkan Perubahan
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
 
               {diffTarget.patchFailedCount > 0 && (
-                <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
-                  <strong>{diffTarget.patchFailedCount} blok patch belum cocok:</strong>{' '}
-                  {diffTarget.patchError || 'Isi file mungkin sudah berubah sebelumnya.'}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  <div className="min-w-0 flex-1">
+                    {diffTarget.isAlreadyApplied ? (
+                      <>
+                        <strong>{diffTarget.patchFailedCount} blok patch gagal diterapkan:</strong>{' '}
+                        {diffTarget.patchError || 'Blok tidak ditemukan pada file saat itu.'}
+                      </>
+                    ) : (
+                      <>
+                        <strong>{diffTarget.patchFailedCount} blok patch belum cocok:</strong>{' '}
+                        {diffTarget.patchError || 'Isi file mungkin sudah berubah sebelumnya.'}
+                      </>
+                    )}
+                  </div>
+                  {props.previewEdit && (
+                    <button
+                      type="button"
+                      disabled={props.isStreaming}
+                      onClick={() =>
+                        props.onRequestAiFixPatch(
+                          props.previewEdit!,
+                          diffTarget.patchFailedBlocks
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-900/60 whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Minta AI Perbaiki
+                    </button>
+                  )}
                 </div>
               )}
 

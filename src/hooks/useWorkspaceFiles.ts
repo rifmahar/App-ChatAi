@@ -10,6 +10,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type {
   ChatMessage,
+  FailedPatchBlockInfo,
   OpenRouterConfig,
   ProposedFileEdit,
   WorkspaceFile,
@@ -225,7 +226,13 @@ export function useWorkspaceFiles({
   const applyEditToWorkspace = useCallback(
     (
       edit: ProposedFileEdit
-    ): { ok: boolean; error?: string; appliedPatches?: number; failedPatches?: number } => {
+    ): {
+      ok: boolean;
+      error?: string;
+      appliedPatches?: number;
+      failedPatches?: number;
+      failedBlocks?: FailedPatchBlockInfo[];
+    } => {
       const current = filesRef.current;
 
       if (edit.action === 'delete') {
@@ -260,6 +267,7 @@ export function useWorkspaceFiles({
               `Tidak ada blok <search> yang cocok dengan isi ${edit.path}.`,
             appliedPatches: 0,
             failedPatches: patchRes.failedCount,
+            failedBlocks: patchRes.failedBlocks,
           };
         }
 
@@ -271,6 +279,7 @@ export function useWorkspaceFiles({
           ok: true,
           appliedPatches: patchRes.appliedCount,
           failedPatches: patchRes.failedCount,
+          failedBlocks: patchRes.failedBlocks,
           error: patchRes.firstError,
         };
       }

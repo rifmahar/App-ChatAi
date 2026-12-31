@@ -30,24 +30,14 @@ export const initDriveAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: (signedInUser?: User | null) => void
 ) => {
-  return onAuthStateChanged(auth, async (user: User | null) => {
+  return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
         onAuthSuccess?.(user, cachedAccessToken);
         return;
       }
-      // Coba dapatkan token OAuth drive secara diam-diam jika pengguna sudah login sebelumnya di browser
-      try {
-        const credentialResult = await user.getIdTokenResult(true);
-        if (credentialResult && auth.currentUser) {
-          // Jika token Firebase aktif tetapi akses token Drive kosong, coba ambil ulang lewat popup ringkas atau pertahankan user
-          onAuthFailure?.(user);
-        } else {
-          onAuthFailure?.(user);
-        }
-      } catch {
-        onAuthFailure?.(user);
-      }
+      // Sesi Firebase masih ada, tetapi access token OAuth Drive (in-memory) hilang setelah reload.
+      onAuthFailure?.(user);
     } else {
       cachedAccessToken = null;
       onAuthFailure?.(null);

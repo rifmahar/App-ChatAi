@@ -5,7 +5,7 @@ import type {
   OpenRouterConfig,
   WorkspaceFile,
 } from '../types';
-import { buildSystemPromptWithInstructions } from './fileParser';
+import { buildSystemPromptWithInstructions, getTruncationReason } from './fileParser';
 import type { ReadFileRequest, SearchCodeRequest } from './fileParser';
 import { extractPrdForContext, findPrdFile, PRD_PATH } from './prd';
 
@@ -675,14 +675,25 @@ export function buildContinuationPayload(
     .join('\n')
     .slice(-300);
 
+  const openTagReason = getTruncationReason(partialAssistantContent);
+  const openTagHintMap: Record<string, string> = {
+    file: 'Terdeteksi tag <file> belum ditutup dengan </file>. Jika isi file sudah lengkap, cukup keluarkan </file> pada baris baru.',
+    patch: 'Terdeteksi tag <patch> belum ditutup dengan </patch>. Jika isi patch sudah lengkap, cukup keluarkan </patch> pada baris baru.',
+    search: 'Terdeteksi tag <search> belum ditutup dengan </search>. Lanjutkan blok lalu tutup </search>, <replace>...</replace>, dan </patch>.',
+    replace: 'Terdeteksi tag <replace> belum ditutup dengan </replace>. Lanjutkan blok lalu tutup </replace> dan </patch>.',
+    code_fence: 'Terdeteksi blok kode markdown (```) belum ditutup. Tutup dengan ``` pada baris baru jika isinya sudah lengkap.',
+  };
+  const openTagHint = openTagReason && openTagHintMap[openTagReason] ? openTagHintMap[openTagReason] : '';
+
   const continuationInstruction = [
     'Jawaban assistant sebelumnya terpotong sebelum selesai.',
     lastLinePreview ? `Baris terakhir yang sudah terkirim: "${lastLinePreview.replace(/"/g, '\\"')}"` : '',
+    openTagHint,
     'INSTRUKSI:',
     '1. Langsung LANJUTKAN tepat setelah teks terakhir pesan assistant sebelumnya tanpa mengulang bagian yang sudah ditulis.',
     '2. Jika sedang di dalam <file path="..."> atau <patch path="...">, langsung teruskan isi kode sisanya lalu tutup tagnya. Jangan tulis ulang tag pembuka.',
     '3. Jangan mengeluarkan tag <read_file> atau <search_code> pada giliran lanjutan ini.',
-    '4. Jika sebenarnya jawaban sudah lengkap, cukup tulis satu kalimat singkat penutup tanpa mengarang isi baru.',
+    '4. Jika sebenarnya seluruh isi sudah lengkap dan tidak ada tag yang perlu ditutup, cukup tulis satu kalimat singkat penutup tanpa mengarang isi baru.',
   ]
     .filter(Boolean)
     .join('\n');
