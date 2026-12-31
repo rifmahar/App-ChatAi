@@ -236,11 +236,21 @@ export async function generatePrdDocument(params: {
         90
       );
       const md = (result.content || accumulated).trim();
-      if (md && md.includes('#')) {
+      // Validasi struktur ketat sesuai kontrak output: harus diawali heading
+      // level-1 (# PRD ...) dan memuat minimal satu heading bagian (## ...).
+      // Cek longgar seperti md.includes('#') bisa lolos oleh teks biasa yang
+      // mengandung '#fff' / '#tag' dan menyimpan PRD rusak.
+      const isValidPrd =
+        md.length > 0 &&
+        md.startsWith('#') &&
+        /^#{1,2}\s/m.test(md) &&
+        /\n##\s/.test(md);
+      if (isValidPrd) {
         return { markdown: md, usedAi: true };
       }
     } catch {
-      // Jatuh ke template terstruktur lokal jika API gagal / dibatalkan tidak dilempar ulang
+      // Jatuh ke template terstruktur lokal jika API gagal;
+      // pembatalan (abort) tetap dilempar ulang agar UI tahu proses dihentikan pengguna.
       if (signal?.aborted) {
         throw new DOMException('Proses PRD dibatalkan.', 'AbortError');
       }

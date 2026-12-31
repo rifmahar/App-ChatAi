@@ -177,7 +177,7 @@ export default function App() {
           ? `Sebagian patch gagal di ${edit.path}`
           : `Perubahan diterapkan ke ${edit.path}`,
         detail: isPartial
-          ? `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek Diff'}).`
+          ? `${res.appliedPatches ?? 0} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek Diff'}).`
           : undefined,
       });
     },
@@ -189,8 +189,21 @@ export default function App() {
     if (!summary) return;
     provState.setConfig((prev) => {
       const existing = (prev.projectMemory || '').trim();
-      const merged = existing ? `${existing}\n${summary}` : summary;
-      return { ...prev, projectMemory: merged.slice(-4000) };
+      // Pisahkan blok PRD yang di-pin agar tidak tergeser keluar memori
+      // saat ringkasan chat baru ditambahkan dan memori dipotong dari belakang.
+      const prdMatch = existing.match(/\[PRD TUJUAN\][\s\S]*?(?=\n\n\[|$)/i);
+      const prdBlock = prdMatch ? prdMatch[0].trim() : '';
+      const withoutPrd = prdBlock ? existing.replace(prdMatch![0], '').trim() : existing;
+      const merged = withoutPrd ? `${withoutPrd}\n${summary}` : summary;
+      // Ringkasan chat hanya boleh memakai sisa budget setelah blok PRD terpin.
+      const chatBudget = prdBlock
+        ? Math.max(0, 4000 - prdBlock.length - 2)
+        : 4000;
+      const capped = chatBudget > 0 ? merged.slice(-chatBudget).trim() : '';
+      return {
+        ...prev,
+        projectMemory: prdBlock ? `${prdBlock}\n\n${capped}`.trim() : capped,
+      };
     });
     pushToast({
       type: 'success',
@@ -223,10 +236,12 @@ export default function App() {
           const withoutOldPrd = existing
             .replace(/\[PRD TUJUAN\][\s\S]*?(?=\n\n\[|$)/i, '')
             .trim();
-          const merged = withoutOldPrd
-            ? `${prdSummary}\n\n${withoutOldPrd}`
-            : prdSummary;
-          return { ...prev, projectMemory: merged.slice(0, 4000) };
+          // Pin PRD di awal memori, lalu pertahankan ringkasan chat TERBARU (tail)
+          // dalam sisa budget — bukan slice(0, 4000) yang membuang ringkasan termbaru.
+          const tailBudget = Math.max(0, 4000 - prdSummary.length - 2);
+          const tail = tailBudget > 0 ? withoutOldPrd.slice(-tailBudget).trim() : '';
+          const merged = tail ? `${prdSummary}\n\n${tail}` : prdSummary;
+          return { ...prev, projectMemory: merged };
         });
       }
 
@@ -237,7 +252,8 @@ export default function App() {
         pushToast({
           type: 'success',
           title: `${PRD_PATH} disimpan`,
-          detail: 'Prompt build berbasis PRD sudah dimasukkan ke kotak chat.',
+          detail:
+            'Prompt build berbasis PRD sudah dimasukkan ke kotak chat. Pastikan tugas di kotak chat sama dengan tugas pada PRD, lalu tekan Enhance.',
         });
         return;
       }

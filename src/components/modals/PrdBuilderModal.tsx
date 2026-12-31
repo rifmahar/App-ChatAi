@@ -29,6 +29,37 @@ import {
   generatePrdDocument,
   PRD_PATH,
 } from '../../lib/prd';
+import { enhanceUserPrompt } from '../../lib/promptEnhancer';
+
+interface StackOption {
+  id: string;
+  label: string;
+  note: string;
+}
+
+/** Saran stack per kategori Build — dipakai pada alur "Gunakan Preset Langsung". */
+const STACK_SUGGESTIONS: Record<string, { label: string; recommended: string; options: StackOption[] }> = {
+  apk: {
+    label: 'Framework APK',
+    recommended: 'flutter',
+    options: [
+      { id: 'flutter', label: 'Flutter (Dart)', note: 'UI konsisten Android & iOS, ekosistem besar, kurva belajar sedang.' },
+      { id: 'kotlin', label: 'Kotlin Native', note: 'Performa terbaik untuk Android murni, kurva belajar lebih tinggi.' },
+      { id: 'rn', label: 'React Native', note: 'Cocok jika sudah terbiasa JavaScript/React.' },
+      { id: 'capacitor', label: 'Capacitor (Web-based)', note: 'Paling mudah bagi pemula web — membungkus aplikasi web jadi APK.' },
+    ],
+  },
+  web: {
+    label: 'Framework Web',
+    recommended: 'react-vite',
+    options: [
+      { id: 'react-vite', label: 'React + Vite + Tailwind', note: 'Cepat & ringan, cocok untuk SPA dan dashboard.' },
+      { id: 'next', label: 'Next.js', note: 'Pilih bila butuh SEO, SSR, atau routing berbasis file.' },
+      { id: 'vue', label: 'Vue 3 + Vite', note: 'Sintaks ramah pemula, dokumentasi bagus.' },
+      { id: 'svelte', label: 'SvelteKit', note: 'Sangat ringan dan sederhana, ekosistem lebih kecil.' },
+    ],
+  },
+};
 
 export interface SavePrdPayload {
   markdown: string;
@@ -62,9 +93,13 @@ export function PrdBuilderModal({
   onSkipToPrompt,
   onSavePrd,
 }: PrdBuilderModalProps): ReactElement | null {
-  const [step, setStep] = useState<'input' | 'preview'>('input');
+  const [step, setStep] = useState<'choice' | 'input' | 'preview' | 'direct'>('input');
   const [title, setTitle] = useState('');
   const [buildPrompt, setBuildPrompt] = useState('');
+  const [directStack, setDirectStack] = useState('');
+  const [directTask, setDirectTask] = useState('');
+  const [directEnhanced, setDirectEnhanced] = useState('');
+  const [isEnhancing, setIsEnhancing] = useState(false);
   const [generatedMarkdown, setGeneratedMarkdown] = useState('');
   const [usedAi, setUsedAi] = useState(false);
   const [pinToMemory, setPinToMemory] = useState(true);
@@ -77,6 +112,13 @@ export function PrdBuilderModal({
   const categoryLabel = preset
     ? PROMPT_PRESET_CATEGORIES.find((c) => c.id === preset.category)?.label
     : undefined;
+  // Alur pilihan (Langsung vs PRD) hanya untuk preset kategori Build.
+  const isBuildPreset =
+    !!preset &&
+    (PROMPT_PRESET_CATEGORIES.find((c) => c.id === preset.category)?.label ?? '')
+      .toLowerCase()
+      .startsWith('build');
+  const stackMeta = preset ? STACK_SUGGESTIONS[preset.category] : undefined;
 
   useEffect(() => {
     if (!open) {
@@ -90,7 +132,7 @@ export function PrdBuilderModal({
       initialTitle.trim() || preset?.label || '';
     const defaultPrompt = preset?.prompt || initialPrompt || '';
 
-    setStep('input');
+    setStep(isBuildPreset ? 'choice' : 'input');
     setTitle(defaultTitle);
     setBuildPrompt(defaultPrompt);
     setGeneratedMarkdown('');
@@ -98,6 +140,10 @@ export function PrdBuilderModal({
     setPinToMemory(true);
     setIsProcessing(false);
     setErrorMsg('');
+    setDirectStack('');
+    setDirectTask('');
+    setDirectEnhanced('');
+    setIsEnhancing(false);
 
     window.setTimeout(() => {
       titleInputRef.current?.focus();
@@ -118,6 +164,7 @@ export function PrdBuilderModal({
       abortRef.current = null;
     }
     setIsProcessing(false);
+    setIsEnhancing(false);
     onClose();
   };
 
@@ -165,6 +212,46 @@ export function PrdBuilderModal({
     }
   };
 
+  // Alur "Gunakan Preset Langsung": tugas user + pilihan stack digabung dengan
+  // preset (di belakang layer) oleh prompt enhancer menjadi prompt siap kirim.    const handleDirectEnhance = async (): Promise<void> => {
+      const task = directTask.trim();
+      if (!task) {
+        setErrorMsg('Isi tugas aplikasi Anda terlebih dahulu sebelum meng-enhance prompt.');
+        return;
+      }
+      setErrorMsg('');
+      setIsEnhancing(true);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      try {
+        const chosen = directStack
+          ? stackMeta?.options.find((o) => o.id === directStack)
+          : undefined;
+        const composed = [
+          `Tugas: ${task}`,
+          chosen ? `Stack pilihan: ${chosen.label} — ${chosen.note}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        const enhanced = await enhanceUserPrompt({
+          config,
+          currentInput: composed,
+          selectedPresetPrompt: preset?.prompt,
+          signal: controller.signal,
+        });
+        setDirectEnhanced(enhanced);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setErrorMsg('Proses enhance dibatalkan.');
+        } else {
+          setErrorMsg('Gagal meng-enhance prompt. Silakan coba lagi.');
+        }
+      } finally {
+        setIsEnhancing(false);
+        abortRef.current = null;
+      }
+    };
+
   const handleFinish = (mode: 'save' | 'insert' | 'send'): void => {
     const md = generatedMarkdown.trim();
     if (!md) {
@@ -199,7 +286,13 @@ export function PrdBuilderModal({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="truncate text-[15px] font-semibold text-slate-900 dark:text-white">
-                  {step === 'input' ? 'Gunakan PRD' : `Pratinjau ${PRD_PATH}`}
+                  {step === 'choice'
+                    ? 'Preset Build'
+                    : step === 'direct'
+                      ? 'Gunakan Preset Langsung'
+                      : step === 'input'
+                        ? 'Gunakan PRD'
+                        : `Pratinjau ${PRD_PATH}`}
                 </h3>
                 {preset && (
                   <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
@@ -241,7 +334,129 @@ export function PrdBuilderModal({
             </div>
           )}
 
-          {step === 'input' ? (
+          {step === 'choice' ? (
+            <div className="space-y-3">
+              <p className="text-[12.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                Preset <strong>{preset?.label}</strong> siap dipakai. Pilih cara menggunakannya:
+              </p>
+              <button
+                type="button"
+                onClick={() => setStep('direct')}
+                className="w-full rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-left transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50"
+              >
+                <span className="block text-[13px] font-semibold text-indigo-700 dark:text-indigo-200">
+                  Gunakan Preset Langsung
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-indigo-600/80 dark:text-indigo-300/80">
+                  Isi tugas + pilih saran framework, lalu enhance menjadi prompt siap kirim.
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep('input')}
+                className="w-full rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-left transition-colors hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/50"
+              >
+                <span className="block text-[13px] font-semibold text-emerald-700 dark:text-emerald-200">
+                  Gunakan Preset untuk Membuat PRD
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-emerald-600/80 dark:text-emerald-300/80">
+                  Susun {PRD_PATH} lengkap sebagai panduan resmi AI sebelum build.
+                </span>
+              </button>
+            </div>
+          ) : step === 'direct' ? (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-slate-200 bg-slate-100/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/40">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  Preset aktif — di belakang layer (tidak perlu disunting)
+                </span>
+                <pre className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  {preset?.prompt}
+                </pre>
+              </div>
+
+              {stackMeta && (
+                <div className="space-y-1.5">
+                  <span className="block text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                    Saran {stackMeta.label}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {stackMeta.options.map((opt) => {
+                      const active = directStack === opt.id;
+                      const recommended = opt.id === stackMeta.recommended;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          title={opt.note}
+                          onClick={() => setDirectStack(active ? '' : opt.id)}
+                          className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? 'border-indigo-500 bg-indigo-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                          }`}
+                        >
+                          {opt.label}
+                          {recommended && (
+                            <span
+                              className={`ml-1 text-[10px] font-semibold ${
+                                active
+                                  ? 'text-indigo-100'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              · cocok
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {directStack && (
+                    <p className="text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      {stackMeta.options.find((o) => o.id === directStack)?.note}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="prd-direct-task"
+                  className="block text-[12.5px] font-semibold text-slate-800 dark:text-slate-100"
+                >
+                  Tugas Anda
+                </label>
+                <textarea
+                  id="prd-direct-task"
+                  rows={4}
+                  value={directTask}
+                  onChange={(e) => setDirectTask(e.target.value)}
+                  disabled={isEnhancing}
+                  placeholder="Contoh: saya akan membuat aplikasi kasir offline dengan laporan harian..."
+                  className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              {directEnhanced && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="prd-direct-enhanced"
+                    className="block text-[12.5px] font-semibold text-slate-800 dark:text-slate-100"
+                  >
+                    Hasil Enhance (dapat disunting)
+                  </label>
+                  <textarea
+                    id="prd-direct-enhanced"
+                    rows={8}
+                    value={directEnhanced}
+                    onChange={(e) => setDirectEnhanced(e.target.value)}
+                    className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              )}
+            </div>
+          ) : step === 'input' ? (
             <>
               <div className="space-y-1.5">
                 <label
@@ -344,20 +559,65 @@ export function PrdBuilderModal({
 
         {/* Footer */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
-          {step === 'input' ? (
+          {step === 'choice' ? (
+            <>
+              <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                Pilih salah satu alur di atas untuk melanjutkan.
+              </span>
+              <span />
+            </>
+          ) : step === 'direct' ? (
             <>
               <button
                 type="button"
-                onClick={() => {
-                  const raw = buildPrompt.trim() || preset?.prompt || '';
-                  handleClose();
-                  if (raw) onSkipToPrompt(raw);
-                }}
-                disabled={isProcessing}
-                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                onClick={() => setStep('choice')}
+                disabled={isEnhancing}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[12px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
               >
-                Lewati &amp; Pakai Prompt Biasa
+                Kembali
               </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDirectEnhance()}
+                  disabled={isEnhancing}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-[12px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-60 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
+                >
+                  {isEnhancing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Meng-enhance...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Enhance Prompt</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const finalPrompt = directEnhanced.trim();
+                    if (!finalPrompt) {
+                      setErrorMsg('Tekan Enhance Prompt terlebih dahulu.');
+                      return;
+                    }
+                    handleClose();
+                    onSkipToPrompt(finalPrompt);
+                  }}
+                  disabled={isEnhancing}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-[12px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-60 dark:hover:bg-indigo-500"
+                >
+                  <span>Pakai di Chat</span>
+                </button>
+              </div>
+            </>
+          ) : step === 'input' ? (
+            <>
+              <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                Tugas + preset akan diproses menjadi {PRD_PATH}.
+              </span>
 
               <div className="flex items-center gap-2">
                 {isProcessing ? (
