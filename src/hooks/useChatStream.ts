@@ -341,7 +341,10 @@ export function useChatStream({
       role: 'user',
       content: text,
       createdAt: Date.now(),
-      attachedFiles: config.autoIncludeWorkspaceContext ? [...effectiveAttached] : [],
+      // Metadata selalu mencerminkan lampiran efektif payload asli (tanpa bergantung
+      // pada autoIncludeWorkspaceContext) agar Retry/Lanjutkan memakai konteks yang
+      // sama — `??` pada pembacaan attachedFiles tidak menangani array kosong.
+      attachedFiles: [...effectiveAttached],
     };
 
     const assistantId = `a-${Date.now()}`;

@@ -9,7 +9,7 @@
  * - useChatStream (streaming chat, Sandbox <read_file>, Memori Lv.3, proposed edits)
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SettingsTab } from './types';
 import {
   buildOpenRouterPayload,
@@ -42,6 +42,7 @@ const MemoizedTopBar = memo(TopBar);
 const MemoizedChatPanel = memo(ChatPanel);
 const MemoizedEditorAndDiffPanel = memo(EditorAndDiffPanel);
 const MemoizedToastStack = memo(ToastStack);
+const MemoizedSettingsModal = memo(SettingsModal);
 
 export default function App() {
   const { darkMode, toggleTheme } = useTheme();
@@ -232,6 +233,62 @@ export default function App() {
     }
   }, [driveChat.activeDriveFile, driveChat.loadFromDriveFile]);
 
+  // Callback Pengaturan/GitHub yang sebelumnya inline — distabilkan agar MemoizedSettingsModal
+  // benar-benar efektif (referensi prop tidak berubah selama mengetik di kotak chat).
+  const handleCloseSettings = useCallback((): void => {
+    setSettingsOpen(false);
+  }, []);
+
+  const handleOpenAddProvider = useCallback((): void => {
+    if (!auth.isAdmin) return;
+    provState.setEditingProvider(null);
+    provState.setProviderModalOpen(true);
+  }, [auth.isAdmin, provState.setEditingProvider, provState.setProviderModalOpen]);
+
+  const handleOpenEditProvider = useCallback(
+    (prov: NonNullable<typeof provState.editingProvider>): void => {
+      if (!auth.isAdmin) return;
+      provState.setEditingProvider(prov);
+      provState.setProviderModalOpen(true);
+    },
+    [auth.isAdmin, provState.setEditingProvider, provState.setProviderModalOpen]
+  );
+
+  const handleTestProviderRow = useCallback(
+    (id: string): void => {
+      void provState.handleTestProviderRow(id);
+    },
+    [provState.handleTestProviderRow]
+  );
+
+  const handleRefreshSheetsStatus = useCallback((): void => {
+    void provState.handleRefreshSheetsStatus();
+  }, [provState.handleRefreshSheetsStatus]);
+
+  const handleLoadSheet = useCallback((): void => {
+    void provState.handleLoadSheet(false);
+  }, [provState.handleLoadSheet]);
+
+  const handleRequestSaveSheet = useCallback((): void => {
+    void provState.handleRequestSaveSheet();
+  }, [provState.handleRequestSaveSheet]);
+
+  const handleStartGitHubOAuth = useCallback((): void => {
+    void github.handleStartGitHubOAuth();
+  }, [github.handleStartGitHubOAuth]);
+
+  const handleDisconnectGitHub = useCallback((): void => {
+    void github.handleDisconnectGitHub();
+  }, [github.handleDisconnectGitHub]);
+
+  const handleOpenNewRepoModal = useCallback((): void => {
+    github.setNewRepoModalOpen(true);
+  }, [github.setNewRepoModalOpen]);
+
+  const handleOpenNewBranchModal = useCallback((): void => {
+    github.setNewBranchModalOpen(true);
+  }, [github.setNewBranchModalOpen]);
+
   // Objek props riwayat Drive distabilkan agar tidak memecah memoisasi
   // SettingsModal/section anak hanya karena referensi objek literal berubah.
   const driveHistory = useMemo(
@@ -306,7 +363,16 @@ export default function App() {
     ]
   );
 
-  // Live payload preview hanya dihitung saat tab Provider Engine dibuka agar mengetik tetap ringan
+  // Saat Pengaturan tertutup, bekukan referensi contextUsage agar SettingsModal (yang tetap
+  // ter-mount) tidak ikut render ulang setiap ketikan di kotak chat.
+  const contextUsageRef = useRef(contextUsage);
+  useEffect(() => {
+    if (settingsOpen) contextUsageRef.current = contextUsage;
+  }, [settingsOpen, contextUsage]);
+  const settingsContextUsage = settingsOpen ? contextUsage : contextUsageRef.current;
+
+  // Live payload preview hanya dihitung saat tab Provider Engine dibuka agar mengetik tetap ringan.
+  // Saat nonaktif kembalikan null (bukan objek literal baru) agar props SettingsModal tetap stabil.
   const livePayloadBuild = useMemo(
     () =>
       settingsOpen && settingsTab === 'engine'
@@ -317,7 +383,7 @@ export default function App() {
             workspace.files,
             workspace.attachedPaths
           )
-        : { payload: {}, customHeaders: {} },
+        : null,
     [
       settingsOpen,
       settingsTab,
@@ -477,28 +543,20 @@ export default function App() {
       )}
 
       {/* Halaman Pengaturan penuh — menggantikan modal melayang; TopBar tetap terlihat */}
-      <SettingsModal
+      <MemoizedSettingsModal
         open={settingsOpen}
         activeTab={settingsTab}
         onChangeTab={setSettingsTab}
-        onClose={() => setSettingsOpen(false)}
+        onClose={handleCloseSettings}
         providers={provState.providers}
         configuredSecrets={provState.configuredSecrets}
         activeProviderId={provState.activeProviderId}
         testingProviderId={provState.testingProviderId}
         onSelectProvider={provState.handleSelectProvider}
-        onOpenAddProvider={() => {
-          if (!auth.isAdmin) return;
-          provState.setEditingProvider(null);
-          provState.setProviderModalOpen(true);
-        }}
-        onOpenEditProvider={(prov) => {
-          if (!auth.isAdmin) return;
-          provState.setEditingProvider(prov);
-          provState.setProviderModalOpen(true);
-        }}
+        onOpenAddProvider={handleOpenAddProvider}
+        onOpenEditProvider={handleOpenEditProvider}
         onDeleteProvider={provState.handleDeleteProvider}
-        onTestProviderRow={(id) => void provState.handleTestProviderRow(id)}
+        onTestProviderRow={handleTestProviderRow}
         userRole={auth.isAdmin ? 'admin' : 'user'}
         globalSheetsStatus={provState.globalSheetsStatus}
         activeSheetMeta={provState.activeSheetMeta}
@@ -507,9 +565,9 @@ export default function App() {
         isSavingSheetId={provState.isSavingSheetId}
         sheetsBusyAction={provState.sheetsBusyAction}
         onSaveSpreadsheetId={provState.handleSaveSpreadsheetId}
-        onRefreshSheetsStatus={() => void provState.handleRefreshSheetsStatus()}
-        onLoadSheet={() => void provState.handleLoadSheet(false)}
-        onRequestSaveSheet={() => void provState.handleRequestSaveSheet()}
+        onRefreshSheetsStatus={handleRefreshSheetsStatus}
+        onLoadSheet={handleLoadSheet}
+        onRequestSaveSheet={handleRequestSaveSheet}
         hasUnsavedSheetChanges={provState.hasUnsavedSheetChanges}
         config={provState.config}
         onUpdateConfig={provState.handleUpdateConfig}
@@ -519,9 +577,11 @@ export default function App() {
         models={provState.models}
         isLoadingModels={provState.isLoadingModels}
         onLoadModels={provState.handleLoadModels}
-        livePayloadPreview={livePayloadBuild.error ? null : livePayloadBuild.payload}
-        livePayloadError={livePayloadBuild.error}
-        contextUsage={contextUsage}
+        livePayloadPreview={
+          livePayloadBuild && !livePayloadBuild.error ? livePayloadBuild.payload : null
+        }
+        livePayloadError={livePayloadBuild?.error ?? ''}
+        contextUsage={settingsContextUsage}
         totalWorkspaceFiles={workspace.totalWorkspaceFiles}
         attachedFileCount={workspace.attachedPaths.length}
         canSnapshotMemory={chat.messages.some((m) => m.role === 'user')}
@@ -547,11 +607,11 @@ export default function App() {
         isGeneratingCommitMsg={github.isGeneratingCommitMsg}
         commitMessage={github.commitMessage}
         onCommitMessageChange={github.setCommitMessage}
-        onStartGitHubOAuth={() => void github.handleStartGitHubOAuth()}
+        onStartGitHubOAuth={handleStartGitHubOAuth}
         onConnectGitHub={github.handleConnectGitHub}
         onSwitchGitHubAccount={github.handleSwitchGitHubAccount}
         onRemoveGitHubAccount={github.handleRemoveGitHubAccount}
-        onDisconnectGitHub={() => void github.handleDisconnectGitHub()}
+        onDisconnectGitHub={handleDisconnectGitHub}
         onSelectRepo={github.handleSelectRepo}
         onSelectBranch={github.handleSelectBranch}
         onRefreshRepos={github.handleRefreshRepos}
@@ -559,8 +619,8 @@ export default function App() {
         onPush={github.handlePush}
         onCheckRemoteStatus={github.handleCheckRemoteStatus}
         onGenerateCommitMessage={github.handleGenerateCommitMessage}
-        onOpenNewRepoModal={() => github.setNewRepoModalOpen(true)}
-        onOpenNewBranchModal={() => github.setNewBranchModalOpen(true)}
+        onOpenNewRepoModal={handleOpenNewRepoModal}
+        onOpenNewBranchModal={handleOpenNewBranchModal}
         onSelectDiffFile={workspace.handleSelectDiffFile}
         onRevertFile={workspace.handleRevertFile}
         driveHistory={driveHistory}
