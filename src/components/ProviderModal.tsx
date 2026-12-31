@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -8,8 +9,15 @@ import {
   RefreshCw,
   Server,
   ShieldCheck,
+  Wand2,
   X,
 } from 'lucide-react';
+import type { ProviderSnippetDraft } from '../lib/providerSnippetImporter';
+import {
+  inferProviderProfileFromBaseUrl,
+  parseProviderSnippet,
+  summarizeSnippetDraft,
+} from '../lib/providerSnippetImporter';
 import type { AIProviderConfig, OpenRouterKeyInfo, OpenRouterModel } from '../types';
 import { PROVIDER_PRESETS } from '../data/starterWorkspace';
 import {
@@ -43,6 +51,18 @@ export function ProviderModal(props: ProviderModalProps) {
   const [testStatus, setTestStatus] = useState<'idle' | 'ok' | 'error'>('idle');
   const [testMessage, setTestMessage] = useState('');
   const [formError, setFormError] = useState('');
+
+  // Impor cuplikan dokumentasi penyedia (cURL / SDK Python / fetch).
+  const [snippetPanelOpen, setSnippetPanelOpen] = useState(true);
+  const [snippetText, setSnippetText] = useState('');
+  const [snippetResult, setSnippetResult] = useState<ProviderSnippetDraft | null>(null);
+  const [snippetBusy, setSnippetBusy] = useState(false);
+  const [applyTarget, setApplyTarget] = useState({
+    url: true,
+    name: true,
+    secret: true,
+    model: true,
+  });
 
   useEffect(() => {
     if (!props.open) return;
@@ -81,6 +101,11 @@ export function ProviderModal(props: ProviderModalProps) {
     setModelSearch('');
     setFreeOnly(false);
     setFormError('');
+    setSnippetPanelOpen(true);
+    setSnippetText('');
+    setSnippetResult(null);
+    setSnippetBusy(false);
+    setApplyTarget({ url: true, name: true, secret: true, model: true });
   }, [props.open, props.editingProvider]);
 
   const filteredModels = useMemo(() => {
@@ -106,6 +131,79 @@ export function ProviderModal(props: ProviderModalProps) {
       ),
     [models]
   );
+
+  /** Nama provider yang layak dibaca dari hostname, mis. api.weizerouter.com -> Weize Router. */
+  const deriveProviderNameFromUrl = (rawUrl: string): string => {
+    try {
+      const host = new URL(rawUrl).hostname.replace(/^www\./, '');
+      const label = host.split('.')[0].replace(/^api-/, '').replace(/[-_]+/g, ' ').trim();
+      if (!label) return '';
+      return label
+        .split(' ')
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .join(' ');
+    } catch {
+      return '';
+    }
+  };
+
+  // Nama Secret hasil impor hanya diterima bila cocok format *_API_KEY yang divalidasi form.
+  const snippetSecretCandidate = useMemo(() => {
+    const raw =
+      snippetResult?.apiKeySource.kind === 'env' ? snippetResult.apiKeySource.name || '' : '';
+    const upper = raw.trim().toUpperCase();
+    if (!upper) return '';
+    return /^[A-Z][A-Z0-9_]{2,60}$/.test(upper) ? upper : '';
+  }, [snippetResult]);
+
+  const handleAnalyzeSnippet = (): void => {
+    setFormError('');
+    setSnippetBusy(true);
+    try {
+      const result = parseProviderSnippet(snippetText);
+      setSnippetResult(result);
+      if (result.baseUrl) {
+        setApplyTarget((prev) => ({ ...prev, url: true }));
+      }
+    } finally {
+      setSnippetBusy(false);
+    }
+  };
+
+  const handleDetectFromBaseUrl = (): void => {
+    setFormError('');
+    const guess = inferProviderProfileFromBaseUrl(baseUrl);
+    if (!guess.ok || !guess.baseUrl) {
+      setFormError(guess.notes[0] || 'Base URL belum dapat dideteksi. Periksa formatnya.');
+      return;
+    }
+    setBaseUrl(guess.baseUrl);
+    if (!name.trim()) setName(deriveProviderNameFromUrl(guess.baseUrl));
+    setFormError('');
+    setTestStatus('idle');
+    setTestMessage('');
+  };
+
+  const handleApplySnippet = (): void => {
+    if (!snippetResult) return;
+    setFormError('');
+
+    if (applyTarget.url && snippetResult.baseUrl) {
+      setBaseUrl(snippetResult.baseUrl);
+    }
+    if (applyTarget.name && !name.trim() && snippetResult.baseUrl) {
+      setName(deriveProviderNameFromUrl(snippetResult.baseUrl));
+    }
+    if (applyTarget.secret && snippetSecretCandidate) {
+      setSecretEnvName(snippetSecretCandidate);
+    }
+    if (applyTarget.model && snippetResult.model) {
+      setModel(snippetResult.model);
+    }
+
+    setTestStatus('idle');
+    setTestMessage('');
+  };
 
   if (!props.open) return null;
 
@@ -135,6 +233,8 @@ export function ProviderModal(props: ProviderModalProps) {
     setTestStatus('idle');
     setTestMessage('');
     setFormError('');
+    setSnippetResult(null);
+    setSnippetText('');
   };
 
   const handleTestConnection = async (): Promise<void> => {
@@ -292,6 +392,138 @@ export function ProviderModal(props: ProviderModalProps) {
                 );
               })}
             </div>
+          </div>
+
+          {/* Impor Cuplikan Dokumentasi — mengisi Base URL, nama, Secret, dan model otomatis */}
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+            <button
+              type="button"
+              onClick={() => setSnippetPanelOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 text-left"
+            >
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-slate-700 dark:text-slate-200">
+                <Wand2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Impor Cuplikan Dokumentasi (cURL / Python / fetch)
+              </span>
+              <span className="text-[11px] text-slate-400">{snippetPanelOpen ? 'Sembunyikan' : 'Tampilkan'}</span>
+            </button>
+
+            {snippetPanelOpen && (
+              <>
+                <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  Tempel contoh dari dokumentasi penyedia. Teks hanya dibaca sebagai teks — tidak pernah dieksekusi,
+                  dan API Key selalu dimasking agar tidak tersimpan di peramban.
+                </p>
+                <textarea
+                  value={snippetText}
+                  onChange={(e) => setSnippetText(e.target.value)}
+                  rows={6}
+                  spellCheck={false}
+                  placeholder={'curl https://api.contoh.com/v1/chat/completions \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d \'{"model":"..."}\'\n\natau:\nclient = OpenAI(api_key=os.environ["WEIZE_API_KEY"], base_url="https://api.weizerouter.com/v1")'}
+                  className="w-full resize-y rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAnalyzeSnippet}
+                    disabled={snippetBusy || !snippetText.trim()}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500"
+                  >
+                    Analisis Cuplikan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDetectFromBaseUrl}
+                    disabled={!baseUrl.trim()}
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-indigo-950"
+                  >
+                    Deteksi dari Base URL
+                  </button>
+                </div>
+
+                {snippetResult && (
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950">
+                    <p className="text-[11.5px] font-medium text-slate-700 dark:text-slate-200">
+                      {summarizeSnippetDraft(snippetResult)}
+                    </p>
+
+                    {snippetResult.endpoint && (
+                      <p className="break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        Endpoint: {snippetResult.endpoint}
+                      </p>
+                    )}
+
+                    {snippetResult.warnings.map((warning, index) => (
+                      <p
+                        key={`${warning.field || 'warn'}-${index}`}
+                        className={`flex items-start gap-1.5 text-[11px] leading-relaxed ${
+                          warning.level === 'error'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : warning.level === 'warn'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{warning.message}</span>
+                      </p>
+                    ))}
+
+                    <div className="flex flex-wrap gap-3 pt-0.5">
+                      {(
+                        [
+                          ['url', 'Base URL'],
+                          ['name', 'Nama'],
+                          ['secret', 'Secret'],
+                          ['model', 'Model'],
+                        ] as const
+                      ).map(([key, label]) => {
+                        const available =
+                          key === 'url'
+                            ? Boolean(snippetResult.baseUrl)
+                            : key === 'name'
+                            ? Boolean(snippetResult.baseUrl)
+                            : key === 'secret'
+                            ? Boolean(snippetSecretCandidate)
+                            : Boolean(snippetResult.model);
+                        return (
+                          <label
+                            key={key}
+                            className={`flex items-center gap-1.5 text-[11.5px] ${
+                              available
+                                ? 'cursor-pointer text-slate-700 dark:text-slate-300'
+                                : 'text-slate-400 dark:text-slate-600'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={applyTarget[key]}
+                              disabled={!available}
+                              onChange={(e) =>
+                                setApplyTarget((prev) => ({ ...prev, [key]: e.target.checked }))
+                              }
+                              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            {label}
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleApplySnippet}
+                      disabled={!snippetResult.ok}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50 dark:hover:bg-emerald-500"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Terapkan ke Form
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           {/* Nama & Base URL */}

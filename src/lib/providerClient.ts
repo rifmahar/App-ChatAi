@@ -22,7 +22,12 @@ export function normalizeBaseUrlClient(raw: string): string {
 
 export function buildChatEndpointFromBase(baseUrl: string): string {
   const clean = normalizeBaseUrlClient(baseUrl);
-  return clean ? `${clean}/chat/completions` : 'https://openrouter.ai/api/v1/chat/completions';
+  if (!clean) {
+    throw new Error(
+      'Base URL provider wajib diisi. Endpoint chat tidak dapat diturunkan secara otomatis.'
+    );
+  }
+  return `${clean}/chat/completions`;
 }
 
 export async function fetchConfiguredSecretNames(): Promise<string[]> {

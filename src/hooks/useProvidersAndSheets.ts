@@ -263,6 +263,20 @@ export function useProvidersAndSheets({
     isSecretReady(config.secretEnvName);
 
   const applyActiveProviderToConfig = useCallback((prov: AIProviderConfig): void => {
+    let endpoint = '';
+    try {
+      endpoint = buildChatEndpointFromBase(prov.baseUrl);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: `Base URL "${prov.name}" belum lengkap`,
+        detail:
+          err instanceof Error
+            ? err.message
+            : 'Lengkapi Base URL provider sebelum menjadikannya provider aktif.',
+      });
+      return;
+    }
     setConfig((prev) => ({
       ...prev,
       activeProviderId: prov.id,
@@ -271,12 +285,12 @@ export function useProvidersAndSheets({
       sheetApiKeyMask: prov.clearSheetApiKey ? undefined : prov.sheetApiKeyMask,
       secretEnvName: prov.secretEnvName,
       apiKey: prov.apiKey,
-      endpoint: buildChatEndpointFromBase(prov.baseUrl),
+      endpoint,
       model: prov.model || prev.model,
     }));
     setKeyInfo(prov.keyInfo || null);
     setModels(prov.models || []);
-  }, []);
+  }, [pushToast]);
 
   const handleSelectProvider = (providerId: string): void => {
     const target = providers.find((p) => p.id === providerId);

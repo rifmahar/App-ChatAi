@@ -121,7 +121,7 @@ async function handleProviderChatProxy(req: Request, res: Response): Promise<voi
     let isOpenRouter = false;
 
     try {
-      const resolved = await resolveProviderChatEndpoint(req.body?.endpoint);
+      const resolved = await resolveProviderChatEndpoint(req.body?.endpoint, req.body?.baseUrl);
       targetUrl = resolved.chatUrl;
       isOpenRouter = resolved.isOpenRouter;
     } catch (e) {

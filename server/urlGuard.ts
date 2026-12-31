@@ -138,19 +138,68 @@ export async function resolveProviderBaseUrl(rawBaseUrl: unknown): Promise<{
   return {
     baseUrl,
     hostname,
-    isOpenRouter: hostname === 'openrouter.ai' || hostname.endsWith('.openrouter.ai'),
+    isOpenRouter: isOpenRouterHostname(hostname),
   };
 }
 
-export async function resolveProviderChatEndpoint(rawEndpoint: unknown): Promise<{
+function isOpenRouterHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === 'openrouter.ai' || lower.endsWith('.openrouter.ai');
+}
+
+/**
+ * Menurunkan URL chat dari Base URL provider TANPA fallback diam-diam.
+ * Sengaja melempar error agar kredensial tidak pernah dikirim ke host default
+ * yang bukan milik provider yang sedang dipakai.
+ */
+export function deriveChatUrlFromBaseUrl(rawBaseUrl: unknown): string {
+  if (typeof rawBaseUrl !== 'string' || !rawBaseUrl.trim()) {
+    throw new Error('Base URL provider wajib diisi untuk menurunkan endpoint chat.');
+  }
+  return `${normalizeBaseUrlString(rawBaseUrl)}/chat/completions`;
+}
+
+export async function resolveProviderChatEndpoint(
+  rawEndpoint: unknown,
+  rawBaseUrl?: unknown
+): Promise<{
   chatUrl: string;
   hostname: string;
   isOpenRouter: boolean;
 }> {
-  const fallback = 'https://openrouter.ai/api/v1/chat/completions';
-  const raw =
-    typeof rawEndpoint === 'string' && rawEndpoint.trim() ? rawEndpoint.trim() : fallback;
-  const parsed = await assertSafePublicHttpsUrl(raw);
+  const endpointText = typeof rawEndpoint === 'string' ? rawEndpoint.trim() : '';
+  const baseUrlText = typeof rawBaseUrl === 'string' ? rawBaseUrl.trim() : '';
+
+  // Prioritas: endpoint eksplisit > turunan dari baseUrl > tolak permintaan.
+  let candidate: string;
+  if (endpointText) {
+    candidate = endpointText;
+  } else if (baseUrlText) {
+    candidate = deriveChatUrlFromBaseUrl(baseUrlText);
+  } else {
+    throw new Error(
+      'Endpoint chat provider wajib diisi. Lengkapi Base URL atau Endpoint Chat pada provider ini sebelum mengirim permintaan.'
+    );
+  }
+
+  const parsed = await assertSafePublicHttpsUrl(candidate);
+
+  // Guard lintas-host: bila baseUrl ikut dikirim, host endpoint harus identik.
+  // Ini menutup celah API Key provider A terkerim ke host provider/default lain.
+  if (baseUrlText) {
+    let baseHostname = '';
+    try {
+      baseHostname = new URL(normalizeBaseUrlString(baseUrlText)).hostname.toLowerCase();
+    } catch {
+      baseHostname = '';
+    }
+    if (baseHostname && baseHostname !== parsed.hostname.toLowerCase()) {
+      throw new Error(
+        `Endpoint chat (${parsed.hostname}) tidak cocok dengan Base URL provider (${baseHostname}). Perbaiki konfigurasi provider agar API Key tidak dikirim ke host yang salah.`
+      );
+    }
+  }
+
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   const finalPath = cleanPath.endsWith('/chat/completions')
     ? cleanPath
@@ -159,6 +208,6 @@ export async function resolveProviderChatEndpoint(rawEndpoint: unknown): Promise
   return {
     chatUrl: `${parsed.origin}${finalPath}`,
     hostname,
-    isOpenRouter: hostname === 'openrouter.ai' || hostname.endsWith('.openrouter.ai'),
+    isOpenRouter: isOpenRouterHostname(hostname),
   };
 }

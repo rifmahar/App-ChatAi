@@ -153,6 +153,17 @@ export const PROVIDER_PRESETS: Array<{
     description: 'Codestral & keluarga model Mistral.',
   },
   {
+    id: 'weize',
+    name: 'Weize Router',
+    baseUrl: 'https://api.weizerouter.com/v1',
+    // Sengaja kosong: dokumentasi resmi hanya memberi placeholder YOUR_MODEL_ID.
+    // Pilih model asli lewat Muat Daftar Model setelah koneksi diuji.
+    defaultModel: '',
+    secretEnvName: 'WEIZE_API_KEY',
+    description:
+      'Router OpenAI-compatible (kuota & fallback multi-model). Wajib muat daftar model setelah koneksi diuji.',
+  },
+  {
     id: 'custom',
     name: 'Custom Gateway',
     baseUrl: '',
