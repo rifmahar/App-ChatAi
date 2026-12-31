@@ -269,8 +269,12 @@ export function detectTruncatedOutput(content: string, finishReason?: string): b
   if (checkUnclosedPair(/<search>/gi, /<\/search>/gi)) return true;
   if (checkUnclosedPair(/<replace>/gi, /<\/replace>/gi)) return true;
 
-  // Cek code fence markdown yang terbuka tanpa penutup
-  const fenceLines = content.match(/^```/gm);
+  // Cek code fence markdown yang terbuka tanpa penutup HANYA di luar blok <file>/<patch> yang sudah selesai
+  // (supaya contoh ``` di dalam README.md atau string kode tidak memicu false positive "terpotong").
+  const withoutCompletedTags = content
+    .replace(/<file\s+path=["'][^"']+["'][^>]*>[\s\S]*?<\/file>/gi, '')
+    .replace(/<patch\s+path=["'][^"']+["'][^>]*>[\s\S]*?<\/patch>/gi, '');
+  const fenceLines = withoutCompletedTags.match(/^```/gm);
   if (fenceLines && fenceLines.length % 2 === 1) {
     return true;
   }
@@ -306,21 +310,108 @@ export function stitchContinuedOutput(existing: string, continuation: string): s
   return existing + continuation;
 }
 
+export interface ReadFileRequest {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface SearchCodeRequest {
+  query: string;
+  pathPrefix?: string;
+}
+
+function parseAttrValue(attrStr: string, names: string[]): string | undefined {
+  for (const name of names) {
+    const re = new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i');
+    const m = re.exec(attrStr);
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  return undefined;
+}
+
+function parsePositiveInt(val: string | undefined): number | undefined {
+  if (!val) return undefined;
+  const n = Number.parseInt(val, 10);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
 /**
- * Mengekstrak permintaan baca file otomatis dari AI dalam format:
- * <read_file path="src/App.tsx" />
+ * Mengekstrak permintaan baca file lengkap maupun rentang baris dari AI:
+ * - <read_file path="src/App.tsx" />
+ * - <read_file path="src/App.tsx" start="10" end="120" />
+ * - <read_file path="src/App.tsx" lines="10-120" />
  */
-export function extractReadFileRequests(markdown: string, validPaths: Set<string>): string[] {
-  const requested: string[] = [];
+export function extractReadFileRequestsDetailed(
+  markdown: string,
+  validPaths: Set<string>
+): ReadFileRequest[] {
+  const requested: ReadFileRequest[] = [];
   const seen = new Set<string>();
-  const regex = /<read_file\s+path=["']([^"']+)["'][^>]*\/?>/gi;
+  const regex = /<read_file\b([^>]*?)\/?>/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(markdown)) !== null) {
-    const clean = match[1].trim().replace(/^(?:\.\/|\/)+/, '');
-    if (clean && validPaths.has(clean) && !seen.has(clean)) {
-      seen.add(clean);
-      requested.push(clean);
+    const attrs = match[1] || '';
+    const rawPath = parseAttrValue(attrs, ['path', 'file']);
+    if (!rawPath) continue;
+    const clean = rawPath.replace(/^(?:\.\/|\/)+/, '');
+    if (!clean || !validPaths.has(clean)) continue;
+
+    let startLine = parsePositiveInt(parseAttrValue(attrs, ['start', 'start_line', 'startLine', 'from']));
+    let endLine = parsePositiveInt(parseAttrValue(attrs, ['end', 'end_line', 'endLine', 'to']));
+
+    if (!startLine && !endLine) {
+      const linesAttr = parseAttrValue(attrs, ['lines', 'range']);
+      const rangeMatch = linesAttr?.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+      if (rangeMatch) {
+        startLine = parsePositiveInt(rangeMatch[1]);
+        endLine = parsePositiveInt(rangeMatch[2]);
+      }
     }
+
+    if (startLine && endLine && endLine < startLine) {
+      const tmp = startLine;
+      startLine = endLine;
+      endLine = tmp;
+    }
+
+    const key = `${clean}:${startLine ?? ''}-${endLine ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    requested.push({ path: clean, startLine, endLine });
+  }
+  return requested;
+}
+
+/**
+ * Mengekstrak permintaan baca file otomatis (hanya path unik, kompatibel mundur).
+ */
+export function extractReadFileRequests(markdown: string, validPaths: Set<string>): string[] {
+  return Array.from(
+    new Set(extractReadFileRequestsDetailed(markdown, validPaths).map((r) => r.path))
+  );
+}
+
+/**
+ * Mengekstrak permintaan pencarian teks lintas file dari AI:
+ * - <search_code query="handleLogin" />
+ * - <search_code query="fetch(" path="src/hooks/" />
+ */
+export function extractSearchCodeRequests(markdown: string): SearchCodeRequest[] {
+  const requested: SearchCodeRequest[] = [];
+  const seen = new Set<string>();
+  const regex = /<search_code\b([^>]*?)\/?>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(markdown)) !== null) {
+    const attrs = match[1] || '';
+    const query = parseAttrValue(attrs, ['query', 'term', 'pattern', 'q']);
+    if (!query || query.length < 2) continue;
+    const rawPrefix = parseAttrValue(attrs, ['path', 'folder', 'dir', 'prefix']);
+    const pathPrefix = rawPrefix ? rawPrefix.replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '') : undefined;
+    const key = `${query.toLowerCase()}@@${(pathPrefix || '').toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    requested.push({ query, pathPrefix });
   }
   return requested;
 }
@@ -355,10 +446,15 @@ export function buildSystemPromptWithInstructions(
   const sandboxGuide = sandboxEnabled
     ? `
 
-Mode Sandbox Aktif: Anda menerima daftar lengkap jalur file proyek (indeks sandbox) agar payload tetap ringan.
-Jika Anda perlu membaca isi file lain yang belum dilampirkan secara penuh sebelum menjawab atau mengedit, cukup keluarkan tag berikut (boleh beberapa tag sekaligus) TANPA mengarang isi file atau membuat blok <file>/<patch> terlebih dahulu:
+Mode Sandbox Aktif: Anda menerima daftar lengkap jalur file proyek beserta ukuran dan jumlah barisnya (indeks sandbox) agar payload tetap ringan.
+Tersedia dua alat otomatis (keluarkan tag TANPA mengarang isi file atau membuat blok <file>/<patch> terlebih dahulu):
+1. **Cari kode lintas semua file proyek** (paling cepat & hemat token saat mencari bug, fungsi, import, atau pesan error):
+<search_code query="kata_kunci" />
+Opsional batasi folder/file: <search_code query="kata_kunci" path="src/hooks/" />
+2. **Baca isi file lengkap** (atau rentang baris untuk file besar):
 <read_file path="path/relatif/file.ext" />
-Sistem akan otomatis mengambil isi file tersebut dari workspace dan mengirimkannya kepada Anda di giliran berikutnya.`
+<read_file path="path/relatif/file.ext" start="1" end="180" />
+Strategi terbaik mencari bug: gunakan <search_code> terlebih dahulu untuk melacak semua titik terkait, lalu gunakan <read_file> (penuh atau rentang baris) pada file yang paling relevan. Sistem akan otomatis menjalankan pencarian / mengambil isi file dan mengirimkannya di giliran berikutnya.`
     : '';
 
   const memoryGuide =

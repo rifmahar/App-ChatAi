@@ -15,9 +15,13 @@ import type {
 import {
   buildContinuationPayload,
   buildOpenRouterPayload,
+  computeDynamicSandboxBudget,
   createCompactPayloadPreview,
+  formatReadFileSlice,
+  formatTokenCount,
   normalizeMemoryLevel,
   normalizeServerTimeoutSec,
+  runWorkspaceCodeSearch,
   sendOpenRouterPayload,
   StreamPartialError,
 } from '../lib/api';
@@ -25,29 +29,31 @@ import {
   detectTruncatedOutput,
   extractMemoryNotes,
   extractProposedEdits,
-  extractReadFileRequests,
+  extractReadFileRequestsDetailed,
+  extractSearchCodeRequests,
   stitchContinuedOutput,
 } from '../lib/fileParser';
 import type { PushToastFn } from './useToasts';
 
 /**
- * Tag <read_file ... /> adalah instruksi internal Sandbox untuk memuat isi file.
+ * Tag <read_file ... /> dan <search_code ... /> adalah instruksi internal Sandbox.
  * Tag ini tidak boleh tampil mentah di UI, jadi dibersihkan dari konten final.
  */
-const READ_FILE_TAG_RE = /<read_file\b[^>]*\/?>(?:[\s\S]*?<\/read_file>)?/gi;
-const stripReadFileTags = (text: string): string => text.replace(READ_FILE_TAG_RE, '');
+const SANDBOX_TOOL_TAG_RE =
+  /<(?:read_file|search_code)\b[^>]*\/?>(?:[\s\S]*?<\/(?:read_file|search_code)>)?/gi;
+const stripSandboxToolTags = (text: string): string => text.replace(SANDBOX_TOOL_TAG_RE, '');
 
 const SANDBOX_LIMIT_NOTICE =
-  'Model meminta membaca file tambahan, tetapi batas konteks Sandbox tercapai. Persempit lampiran atau aktifkan Mode Sandbox Ringan, lalu kirim ulang.';
+  'Model masih mencoba membaca file tambahan setelah batas putaran Sandbox tercapai. Persempit pencarian ke folder/file terkait atau naikkan batas Context Window di Pengaturan, lalu kirim ulang.';
 
 /**
- * Bersihkan tag <read_file> dari konten yang ditampilkan ke UI. Dipakai di
+ * Bersihkan tag alat internal Sandbox dari konten yang ditampilkan ke UI. Dipakai di
  * jalur sukses MAUPUN jalur abort/error agar tag internal tidak pernah bocor.
- * Jika setelah dibersihkan konten menjadi kosong padahal semula ada tag
- * (model hanya sempat meminta baca file), tampilkan pesan penjelasan.
+ * Jika setelah dibersihkan konten menjadi kosong padahal semula ada tag alat,
+ * tampilkan pesan penjelasan singkat.
  */
 const toDisplayContent = (raw: string): string => {
-  const stripped = stripReadFileTags(raw);
+  const stripped = stripSandboxToolTags(raw);
   if (stripped.trim()) return stripped;
   return stripped !== raw ? SANDBOX_LIMIT_NOTICE : stripped;
 };
@@ -66,6 +72,7 @@ export interface UseChatStreamOptions {
   attachedPaths: string[];
   activeProviderId: string;
   activeConfigHasAuth: boolean;
+  modelContextLimit?: number;
   setActiveFilePath?: (path: string | null) => void;
   setPreviewEdit: (edit: ProposedFileEdit | null) => void;
   applyEditToWorkspace: (edit: ProposedFileEdit) => ApplyWorkspaceEditResult;
@@ -82,6 +89,7 @@ export function useChatStream({
   attachedPaths,
   activeProviderId,
   activeConfigHasAuth,
+  modelContextLimit,
   setPreviewEdit,
   applyEditToWorkspace,
   openSettings,
@@ -171,8 +179,14 @@ export function useChatStream({
     );
     // Bersihkan tag instruksi <read_file> agar tidak tampil sebagai teks mentah.
     const displayContent = toDisplayContent(cleanContent);
-    const isTruncated =
-      Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
+    // Pada mode lanjutan, result.content hanyalah potongan ekor (mis. penutup </file> atau ``` saja),
+    // sehingga result.truncated dari chunk mentah sering false-positive. Evaluasi ulang dari
+    // cleanContent yang sudah dijahit utuh + finishReason.
+    const isTruncated = isContinuation
+      ? result.finishReason === 'length' ||
+        result.finishReason === 'max_tokens' ||
+        detectTruncatedOutput(cleanContent, result.finishReason)
+      : Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
 
     setMessages((prev) =>
       prev.map((m) =>
@@ -370,13 +384,36 @@ export function useChatStream({
     abortRef.current = controller;
 
     const validWorkspacePaths = new Set(files.filter((f) => !f.deleted).map((f) => f.path));
+    const fileMap = new Map(files.filter((f) => !f.deleted).map((f) => [f.path, f]));
     const sandboxReadSet = new Set<string>();
+    const sandboxFullReadSet = new Set<string>();
+    const executedSearchKeys = new Set<string>();
+    const executedSliceKeys = new Set<string>();
+    const evidenceBlocks: string[] = [];
+    let evidenceChars = 0;
+
     let workingAttached = [...effectiveAttached];
     let currentPromptText = text;
     let currentBuilt = built;
+    let forceWrapUpNextRound = false;
+
+    const isSandboxBuilder = config.sandboxIndexMode !== false && config.mode === 'builder';
+    const budget = computeDynamicSandboxBudget(config, modelContextLimit);
+    const maxEvidenceChars = Math.min(180_000, Math.floor(budget.maxChars * 0.35));
+
+    const appendEvidence = (block: string): boolean => {
+      if (!block.trim()) return false;
+      const addedLen = block.length + 2;
+      if (evidenceChars + addedLen > maxEvidenceChars) {
+        return false;
+      }
+      evidenceBlocks.push(block);
+      evidenceChars += addedLen;
+      return true;
+    };
 
     try {
-      const maxRounds = config.sandboxIndexMode !== false && config.mode === 'builder' ? 6 : 1;
+      const maxRounds = isSandboxBuilder ? budget.maxRounds : 1;
       let finalResult = null as Awaited<ReturnType<typeof sendOpenRouterPayload>> | null;
 
       for (let round = 0; round < maxRounds; round++) {
@@ -412,71 +449,165 @@ export function useChatStream({
           );
         });
 
+        if (!isSandboxBuilder || forceWrapUpNextRound) {
+          finalResult = result;
+          break;
+        }
+
         const proposedSoFar = extractProposedEdits(result.content);
-        const requestedPaths =
-          config.sandboxIndexMode !== false && config.mode === 'builder'
-            ? extractReadFileRequests(result.content, validWorkspacePaths).filter(
-                (p) => !workingAttached.includes(p)
-              )
-            : [];
+        if (proposedSoFar.length > 0) {
+          finalResult = result;
+          break;
+        }
 
-        if (requestedPaths.length > 0 && proposedSoFar.length === 0 && round < maxRounds - 1) {
-          const limitedPaths = requestedPaths.slice(0, 8);
-          
-          // Budget check: cegah payload membengkak tak terkendali (maks ~80.000 karakter)
-          const SANDBOX_MAX_CHARS = 80000;
-          const currentTotalChars = workingAttached.reduce(
-            (sum, p) => sum + (files.find((f) => f.path === p)?.content.length ?? 0),
-            0
+        const searchRequests = extractSearchCodeRequests(result.content)
+          .filter((req) => {
+            const key = `${req.query.toLowerCase()}@@${(req.pathPrefix || '').toLowerCase()}`;
+            return !executedSearchKeys.has(key);
+          })
+          .slice(0, budget.maxSearchesPerRound);
+
+        const detailedReads = extractReadFileRequestsDetailed(result.content, validWorkspacePaths);
+        const newSliceReads = detailedReads.filter((r) => {
+          if (!r.startLine && !r.endLine) return false;
+          const key = `${r.path}:${r.startLine ?? ''}-${r.endLine ?? ''}`;
+          return !executedSliceKeys.has(key);
+        });
+        const newFullReads = detailedReads
+          .filter((r) => !r.startLine && !r.endLine && !workingAttached.includes(r.path))
+          .map((r) => r.path)
+          .filter((p, idx, arr) => arr.indexOf(p) === idx)
+          .slice(0, budget.maxFilesPerRound);
+
+        if (searchRequests.length === 0 && newSliceReads.length === 0 && newFullReads.length === 0) {
+          finalResult = result;
+          break;
+        }
+
+        // 1. Jalankan pencarian teks lintas seluruh file proyek (<search_code>)
+        const ranSearches: string[] = [];
+        const skippedPaths: string[] = [];
+        if (searchRequests.length > 0) {
+          const searchOutput = runWorkspaceCodeSearch(files, searchRequests);
+          if (appendEvidence(searchOutput)) {
+            for (const req of searchRequests) {
+              const key = `${req.query.toLowerCase()}@@${(req.pathPrefix || '').toLowerCase()}`;
+              executedSearchKeys.add(key);
+              const label = `cari:"${req.query}"${req.pathPrefix ? `@${req.pathPrefix}` : ''}`;
+              sandboxReadSet.add(label);
+              ranSearches.push(label);
+            }
+          } else {
+            for (const req of searchRequests) {
+              skippedPaths.push(`pencarian "${req.query}"`);
+            }
+          }
+        }
+
+        // 2. Jalankan pembacaan rentang baris (<read_file start="..." end="..." />)
+        const loadedSlices: string[] = [];
+        for (const req of newSliceReads) {
+          const fileObj = fileMap.get(req.path);
+          if (!fileObj) continue;
+          const sliceText = formatReadFileSlice(fileObj, req);
+          const key = `${req.path}:${req.startLine ?? ''}-${req.endLine ?? ''}`;
+          if (!appendEvidence(sliceText)) {
+            skippedPaths.push(`${req.path} (baris ${req.startLine ?? 1}-${req.endLine ?? 'akhir'})`);
+            continue;
+          }
+          executedSliceKeys.add(key);
+          const label = `${req.path} (${req.startLine ?? 1}-${req.endLine ?? 'akhir'})`;
+          sandboxReadSet.add(label);
+          loadedSlices.push(label);
+        }
+
+        // 3. Muat file penuh dengan batas karakter dinamis mengikuti Context Window
+        const currentTotalChars = workingAttached.reduce(
+          (sum, p) => sum + (fileMap.get(p)?.content.length ?? 0),
+          0
+        );
+        const pathsToAdd: string[] = [];
+        let addedChars = 0;
+        for (const p of newFullReads) {
+          const fileContent = fileMap.get(p)?.content ?? '';
+          if (currentTotalChars + addedChars + fileContent.length > budget.maxChars) {
+            skippedPaths.push(p);
+            continue;
+          }
+          pathsToAdd.push(p);
+          addedChars += fileContent.length;
+        }
+
+        for (const p of pathsToAdd) {
+          sandboxReadSet.add(p);
+          sandboxFullReadSet.add(p);
+          if (!workingAttached.includes(p)) {
+            workingAttached = [...workingAttached, p];
+          }
+        }
+
+        const totalLoadedThisRound = ranSearches.length + loadedSlices.length + pathsToAdd.length;
+        const isLastToolRound = round >= maxRounds - 2;
+        const hitHardBudget = totalLoadedThisRound === 0 && skippedPaths.length > 0;
+
+        const evidenceSection =
+          evidenceBlocks.length > 0
+            ? `\n\n=== BUKTI KODE DARI PENCARIAN & POTONGAN FILE SANDBOX ===\n${evidenceBlocks.join('\n\n')}`
+            : '';
+
+        if (hitHardBudget || isLastToolRound) {
+          forceWrapUpNextRound = true;
+          const approxCurrent = formatTokenCount(
+            Math.ceil((currentTotalChars + addedChars + evidenceChars) / 3.5)
           );
-          
-          const pathsToAdd: string[] = [];
-          let addedChars = 0;
-          for (const p of limitedPaths) {
-            const fileContent = files.find((f) => f.path === p)?.content ?? '';
-            if (currentTotalChars + addedChars + fileContent.length > SANDBOX_MAX_CHARS) {
-              // Lewati hanya file yang terlalu besar; file lebih kecil setelahnya
-              // tetap bisa dimuat (sebelumnya `break` menghentikan seluruh loop,
-              // padahal komentar mengatakan "lewati").
-              continue;
-            }
-            pathsToAdd.push(p);
-            addedChars += fileContent.length;
-          }
-
-          if (pathsToAdd.length === 0) {
-            // Limit tercapai, tidak bisa menambah file baru. Paksa model menjawab.
-            finalResult = result;
-            const approxTokensLimit = Math.ceil(currentTotalChars / 4);
-            pushToast({
-              type: 'info',
-              title: 'Batas Sandbox Tercapai',
-              detail: `Konteks file mencapai ~${approxTokensLimit} token. Pemuatan file dihentikan.`,
-            });
-            break;
-          }
-
-          for (const p of pathsToAdd) {
-            sandboxReadSet.add(p);
-            if (!workingAttached.includes(p)) {
-              workingAttached = [...workingAttached, p];
-            }
-          }
-          
-          const totalChars = currentTotalChars + addedChars;
-          const approxTokens = Math.ceil(totalChars / 4);
           pushToast({
             type: 'info',
-            title: 'Sandbox Membaca File',
-            detail: `${pathsToAdd.length} file dimuat. Total ~${approxTokens} token.`,
+            title: hitHardBudget ? 'Batas Konteks Sandbox Tercapai' : 'Menyusun Kesimpulan Akhir',
+            detail: `~${approxCurrent} token bukti terkumpul. AI diminta merangkum hasil analisis sekarang.`,
           });
 
-          currentPromptText = `${text}\n\n[Sistem Sandbox: Isi file yang Anda minta (${pathsToAdd.join(', ')}) telah dimuat ke bagian "Isi file terlampir" di atas. Lanjutkan menjawab permintaan pengguna secara lengkap tanpa mengulangi tag <read_file> untuk file yang sama.]`;
+          const skippedNote =
+            skippedPaths.length > 0
+              ? `\nFile yang belum sempat dimuat penuh karena batas konteks (~${formatTokenCount(budget.approxTokens)} token): ${skippedPaths.join(', ')}.`
+              : '';
+          const newlyLoadedNote =
+            pathsToAdd.length > 0 ? `\nFile penuh tambahan yang baru dimuat: ${pathsToAdd.join(', ')}.` : '';
+
+          currentPromptText = `${text}${evidenceSection}\n\n[Sistem Sandbox — GILIRAN PENUTUP: ${
+            hitHardBudget
+              ? `Batas konteks otomatis (~${formatTokenCount(budget.approxTokens)} token) telah tercapai.`
+              : 'Batas putaran pembacaan otomatis telah tercapai.'
+          }${newlyLoadedNote}${skippedNote}\nINSTRUKSI WAJIB:\n1. DILARANG mengeluarkan tag <read_file> atau <search_code> lagi pada giliran ini.\n2. Berikan analisis bug, jawaban, atau patch terbaik Anda berdasarkan seluruh file dan bukti pencarian yang sudah dimuat.\n3. Jika masih ada file penting yang belum sempat diperiksa, sebutkan daftarnya dengan jujur di akhir jawaban agar pengguna dapat menanyakannya pada giliran berikutnya.]`;
           continue;
         }
 
-        finalResult = result;
-        break;
+        const totalChars = currentTotalChars + addedChars + evidenceChars;
+        const approxTokens = formatTokenCount(Math.ceil(totalChars / 3.5));
+        const parts: string[] = [];
+        if (ranSearches.length > 0) parts.push(`${ranSearches.length} pencarian`);
+        if (loadedSlices.length > 0) parts.push(`${loadedSlices.length} potongan baris`);
+        if (pathsToAdd.length > 0) parts.push(`${pathsToAdd.length} file`);
+        pushToast({
+          type: 'info',
+          title: 'Sandbox Memproses Kode',
+          detail: `${parts.join(', ')} dimuat. Total ~${approxTokens} / ${formatTokenCount(budget.approxTokens)} token.`,
+        });
+
+        const statusNotes: string[] = [];
+        if (pathsToAdd.length > 0) {
+          statusNotes.push(`File penuh yang baru dimuat ke "Isi file terlampir": ${pathsToAdd.join(', ')}.`);
+        }
+        if (ranSearches.length > 0 || loadedSlices.length > 0) {
+          statusNotes.push('Hasil <search_code> dan/atau potongan baris file tersedia di bagian BUKTI KODE di atas.');
+        }
+        if (skippedPaths.length > 0) {
+          statusNotes.push(
+            `File berikut dilewati karena mendekati batas konteks (${skippedPaths.join(', ')}). Gunakan <search_code> atau <read_file path="..." start="..." end="..." /> jika Anda hanya perlu bagian tertentu.`
+          );
+        }
+
+        currentPromptText = `${text}${evidenceSection}\n\n[Sistem Sandbox: ${statusNotes.join(' ')} Lanjutkan analisis Anda secara menyeluruh tanpa mengulangi tag yang sama.]`;
+        continue;
       }
 
       if (finalResult) {
@@ -487,17 +618,16 @@ export function useChatStream({
     } catch (err) {
       handleStreamCatch(err, assistantId, {});
     } finally {
-      // Persist file yang dimuat Sandbox ke metadata pesan user supaya
-      // "Lanjutkan Respons" & "Retry" membangun payload dengan konteks yang
-      // sama seperti payload asli (file hasil <read_file> ikut terlampir).
-      if (sandboxReadSet.size > 0) {
+      // Persist hanya path file penuh yang dimuat Sandbox ke metadata pesan user
+      // supaya "Lanjutkan Respons" & "Retry" membangun payload dengan konteks sama.
+      if (sandboxFullReadSet.size > 0) {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === userMsg.id
               ? {
                   ...m,
                   attachedFiles: Array.from(
-                    new Set([...(m.attachedFiles || []), ...sandboxReadSet])
+                    new Set([...(m.attachedFiles || []), ...sandboxFullReadSet])
                   ),
                 }
               : m

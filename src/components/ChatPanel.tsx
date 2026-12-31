@@ -189,7 +189,7 @@ export function ChatPanel(props: ChatPanelProps) {
             </span>
 
             {/* Mark geometris dengan gradasi premium */}
-            <div className="mb-5 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-violet-600 text-white shadow-lg shadow-indigo-500/25 ring-1 ring-indigo-400/40">
+            <div className="mb-5 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-lg ring-1 ring-indigo-400/40">
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
@@ -208,9 +208,9 @@ export function ChatPanel(props: ChatPanelProps) {
               </svg>
             </div>
 
-            <h1 className="font-display text-3xl font-bold tracking-tight text-slate-900 sm:text-[2.6rem] sm:leading-[1.15] dark:text-white [text-wrap:balance]">
+            <h1 className="font-display text-3xl font-bold tracking-tight text-slate-900 sm:text-[2.6rem] sm:leading-[1.15] dark:text-white">
               Satu workspace,{' '}
-              <span className="bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-500 bg-clip-text text-transparent dark:from-indigo-400 dark:via-violet-400 dark:to-fuchsia-400">
+              <span className="text-indigo-600 dark:text-indigo-400">
                 semua model AI
               </span>
               .

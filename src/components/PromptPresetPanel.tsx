@@ -52,7 +52,7 @@ export function PromptPresetPanel({ open, onClose, onSelectPreset }: PromptPrese
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-sm">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
               <Wand2 className="h-4 w-4" />
             </span>
             <div className="min-w-0">

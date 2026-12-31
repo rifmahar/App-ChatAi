@@ -16,6 +16,7 @@ import {
   computeContextUsage,
   generateSessionMemorySummary,
 } from './lib/api';
+import { CURATED_OPENROUTER_MODELS } from './data/starterWorkspace';
 import { useTheme } from './hooks/useTheme';
 import { useToasts } from './hooks/useToasts';
 import { useAppAuth } from './hooks/useAppAuth';
@@ -92,6 +93,11 @@ export default function App() {
     pushToast,
   });
 
+  const activeModelContextLimit = useMemo(() => {
+    const all = provState.models.length > 0 ? provState.models : CURATED_OPENROUTER_MODELS;
+    return all.find((m) => m.id === provState.config.model)?.contextLength;
+  }, [provState.models, provState.config.model]);
+
   const chat = useChatStream({
     config: provState.config,
     setConfig: provState.setConfig,
@@ -99,6 +105,7 @@ export default function App() {
     attachedPaths: workspace.attachedPaths,
     activeProviderId: provState.activeProviderId,
     activeConfigHasAuth: provState.activeConfigHasAuth,
+    modelContextLimit: activeModelContextLimit,
     setPreviewEdit: workspace.setPreviewEdit,
     applyEditToWorkspace: workspace.applyEditToWorkspace,
     openSettings,

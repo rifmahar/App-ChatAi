@@ -6,12 +6,21 @@ import type {
   WorkspaceFile,
 } from '../types';
 import { buildSystemPromptWithInstructions } from './fileParser';
+import type { ReadFileRequest, SearchCodeRequest } from './fileParser';
 
 export interface BuildPayloadResult {
   payload: Record<string, unknown>;
   customHeaders: Record<string, string>;
   contextUsage?: ContextUsageInfo;
   error?: string;
+}
+
+export interface SandboxBudget {
+  maxChars: number;
+  approxTokens: number;
+  maxRounds: number;
+  maxFilesPerRound: number;
+  maxSearchesPerRound: number;
 }
 
 /** Estimasi cepat jumlah token (cocok untuk campuran kode & bahasa Indonesia). */
@@ -33,6 +42,56 @@ export function formatTokenCount(tokens: number): string {
 }
 
 const MAX_SINGLE_FILE_CHARS = 160_000;
+const MAX_SLICE_LINES = 350;
+const MAX_SLICE_CHARS = 28_000;
+const MAX_SEARCH_MATCHES_PER_QUERY = 25;
+const MAX_SEARCH_MATCHES_PER_FILE = 6;
+const MAX_SEARCH_LINE_CHARS = 140;
+
+function countLinesFast(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+/**
+ * Menghitung batas karakter & putaran Sandbox secara dinamis berdasarkan
+ * pengaturan maxContextTokens serta model aktif (tetap aman untuk model :free,
+ * lega untuk model 200K-1M token).
+ */
+export function computeDynamicSandboxBudget(
+  config: OpenRouterConfig,
+  modelContextLimit?: number
+): SandboxBudget {
+  const configuredMax = Math.max(4_096, Math.min(1_000_000, config.maxContextTokens || 1_000_000));
+  const effectiveMaxTokens =
+    typeof modelContextLimit === 'number' && modelContextLimit > 0
+      ? Math.min(configuredMax, modelContextLimit)
+      : configuredMax;
+
+  const isFree = (config.model || '').toLowerCase().includes(':free');
+  const reservedOutput = Math.min(config.maxTokens || 16_384, Math.floor(effectiveMaxTokens * 0.2));
+  const usableTokens = Math.max(8_000, effectiveMaxTokens - reservedOutput - 6_000);
+
+  // Gunakan maksimal 55% ruang token untuk file yang dimuat otomatis (sisa untuk riwayat & bukti pencarian)
+  const targetFileTokens = Math.floor(usableTokens * 0.55);
+  const rawMaxChars = Math.floor(targetFileTokens * 3.5);
+
+  const maxChars = isFree
+    ? Math.max(80_000, Math.min(120_000, rawMaxChars))
+    : Math.max(80_000, Math.min(1_400_000, rawMaxChars));
+
+  return {
+    maxChars,
+    approxTokens: Math.ceil(maxChars / 3.5),
+    maxRounds: isFree ? 8 : 12,
+    maxFilesPerRound: isFree ? 10 : 14,
+    maxSearchesPerRound: 6,
+  };
+}
 
 export function isHeavyOrBoilerplateFile(filePath: string, content: string): boolean {
   const lower = filePath.toLowerCase();
@@ -63,11 +122,12 @@ export function buildWorkspaceTreeIndex(files: WorkspaceFile[], attachedPaths: s
   const attachedSet = new Set(attachedPaths);
   const lines = active.map((f) => {
     const size = formatByteSize(f.content.length);
+    const lineCount = countLinesFast(f.content);
     const flags: string[] = [];
     if (attachedSet.has(f.path)) flags.push('TERLAMPIR');
     if (f.content.length > 80_000) flags.push('BESAR');
     const suffix = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
-    return `- ${f.path} (${size})${suffix}`;
+    return `- ${f.path} (${size}, ${lineCount} baris)${suffix}`;
   });
   return `Daftar file proyek di Sandbox (${active.length} file):\n${lines.join('\n')}`;
 }
@@ -79,11 +139,111 @@ export function buildWorkspaceContextText(files: WorkspaceFile[], attachedPaths:
     .map((f) => {
       const content =
         f.content.length > MAX_SINGLE_FILE_CHARS
-          ? `${f.content.slice(0, MAX_SINGLE_FILE_CHARS)}\n\n[... sebagian isi file ${f.path} dipotong karena melebihi 160 KB ...]`
+          ? `${f.content.slice(0, MAX_SINGLE_FILE_CHARS)}\n\n[... sebagian isi file ${f.path} dipotong karena melebihi 160 KB. Gunakan <read_file path="${f.path}" start="BARIS_AWAL" end="BARIS_AKHIR" /> untuk membaca bagian lain. ...]`
           : f.content;
       return `--- FILE: ${f.path} ---\n${content}`;
     })
     .join('\n\n');
+}
+
+/**
+ * Memformat potongan rentang baris dari sebuah file untuk <read_file path="..." start="..." end="..." />.
+ */
+export function formatReadFileSlice(file: WorkspaceFile, req: ReadFileRequest): string {
+  const allLines = file.content.replace(/\r\n/g, '\n').split('\n');
+  const totalLines = allLines.length;
+  const start = Math.max(1, Math.min(totalLines, req.startLine ?? 1));
+  const requestedEnd = req.endLine ?? Math.min(totalLines, start + 180);
+  const clampedEnd = Math.max(start, Math.min(totalLines, requestedEnd, start + MAX_SLICE_LINES - 1));
+
+  const sliceLines: string[] = [];
+  let charCount = 0;
+  let actualEnd = start - 1;
+  for (let i = start; i <= clampedEnd; i++) {
+    const lineText = `${i}: ${allLines[i - 1]}`;
+    if (sliceLines.length > 0 && charCount + lineText.length + 1 > MAX_SLICE_CHARS) {
+      break;
+    }
+    sliceLines.push(lineText);
+    charCount += lineText.length + 1;
+    actualEnd = i;
+  }
+
+  const truncatedNote =
+    actualEnd < requestedEnd && actualEnd < totalLines
+      ? `\n[... dipotong di baris ${actualEnd}; total file ${totalLines} baris. Minta rentang lanjutan jika diperlukan. ...]`
+      : '';
+
+  return `--- POTONGAN FILE: ${file.path} (baris ${start}-${actualEnd} dari ${totalLines}) ---\n${sliceLines.join('\n')}${truncatedNote}`;
+}
+
+/**
+ * Menjalankan pencarian teks cepat (case-insensitive) lintas seluruh file proyek di Sandbox.
+ * Mengembalikan ringkasan kompak path:baris:cuplikan agar AI langsung menemukan lokasi bug.
+ */
+export function runWorkspaceCodeSearch(
+  files: WorkspaceFile[],
+  requests: SearchCodeRequest[]
+): string {
+  const activeFiles = files
+    .filter((f) => !f.deleted)
+    .sort((a, b) => a.path.localeCompare(b.path));
+
+  const sections: string[] = [];
+
+  for (const req of requests) {
+    const qLower = req.query.toLowerCase();
+    const prefixLower = req.pathPrefix ? req.pathPrefix.toLowerCase() : '';
+    const matches: string[] = [];
+    let totalMatches = 0;
+    const matchedFiles = new Set<string>();
+
+    for (const file of activeFiles) {
+      const pathLower = file.path.toLowerCase();
+      if (prefixLower && !pathLower.startsWith(prefixLower) && !pathLower.includes(`/${prefixLower}`)) {
+        continue;
+      }
+      // Lewati file boilerplate / minified / lockfile saat pencarian global (kecuali folder diminta eksplisit)
+      if (!prefixLower && isHeavyOrBoilerplateFile(file.path, '')) {
+        continue;
+      }
+      if (!file.content.toLowerCase().includes(qLower)) {
+        continue;
+      }
+
+      const lines = file.content.replace(/\r\n/g, '\n').split('\n');
+      let fileMatchCount = 0;
+      for (let idx = 0; idx < lines.length; idx++) {
+        if (!lines[idx].toLowerCase().includes(qLower)) continue;
+        totalMatches++;
+        matchedFiles.add(file.path);
+        if (matches.length < MAX_SEARCH_MATCHES_PER_QUERY && fileMatchCount < MAX_SEARCH_MATCHES_PER_FILE) {
+          const trimmed = lines[idx].trim();
+          const snippet =
+            trimmed.length > MAX_SEARCH_LINE_CHARS
+              ? `${trimmed.slice(0, MAX_SEARCH_LINE_CHARS)}...`
+              : trimmed;
+          matches.push(`${file.path}:${idx + 1}: ${snippet}`);
+          fileMatchCount++;
+        }
+      }
+    }
+
+    const scopeLabel = req.pathPrefix ? ` di "${req.pathPrefix}"` : '';
+    if (matches.length === 0) {
+      sections.push(`Hasil <search_code query="${req.query}"${scopeLabel}>: tidak ditemukan kecocokan.`);
+    } else {
+      const moreNote =
+        totalMatches > matches.length
+          ? `\n[... menampilkan ${matches.length} dari ${totalMatches} kecocokan di ${matchedFiles.size} file; persempit query atau tambahkan path="..." bila perlu ...]`
+          : '';
+      sections.push(
+        `Hasil <search_code query="${req.query}"${scopeLabel}> (${totalMatches} kecocokan di ${matchedFiles.size} file):\n${matches.join('\n')}${moreNote}`
+      );
+    }
+  }
+
+  return sections.join('\n\n');
 }
 
 export function normalizeMemoryLevel(level?: number): ContextMemoryLevel {
@@ -488,6 +648,9 @@ export function createCompactPayloadPreview(payload: Record<string, unknown>): s
 
 /**
  * Membangun payload lanjutan ("Lanjutkan Respons") ketika output AI terpotong akibat timeout atau max_tokens.
+ * Pada mode Form Builder, konteks file proyek tetap ditempel pada pesan user ASLI sebelum jawaban
+ * parsial assistant (bukan diulang setelah jawaban), sehingga model melihat urutan percakapan yang
+ * natural dan tidak bingung / berhalusinasi saat menyambung.
  */
 export function buildContinuationPayload(
   config: OpenRouterConfig,
@@ -496,34 +659,125 @@ export function buildContinuationPayload(
   workspaceFiles: WorkspaceFile[],
   attachedPaths: string[]
 ): BuildPayloadResult {
-  const tailSnippet = partialAssistantContent.slice(-900);
+  const lastLinePreview = partialAssistantContent
+    .trimEnd()
+    .split('\n')
+    .slice(-3)
+    .join('\n')
+    .slice(-300);
+
   const continuationInstruction = [
-    'Respons Anda sebelumnya terpotong sebelum selesai (kemungkinan karena timeout atau batas token output).',
-    'Di bawah ini adalah akhir dari teks yang sudah Anda hasilkan:',
-    '```text',
-    tailSnippet,
-    '```',
-    'INSTRUKSI KETAT:',
-    '1. LANJUTKAN tepat dari karakter/baris terakhir di atas tanpa mengulang kode atau penjelasan yang sudah terkirim.',
-    '2. Jika sebelumnya Anda sedang berada di dalam tag <file path="..."> atau <patch path="...">, langsung teruskan isi sisanya lalu tutup dengan </file> atau </patch>.',
-    '3. Jangan membungkus ulang tag pembuka yang sudah dimulai sebelumnya, dan jangan menyingkat kode dengan "// ...existing code".',
-  ].join('\n');
+    'Jawaban assistant sebelumnya terpotong sebelum selesai.',
+    lastLinePreview ? `Baris terakhir yang sudah terkirim: "${lastLinePreview.replace(/"/g, '\\"')}"` : '',
+    'INSTRUKSI:',
+    '1. Langsung LANJUTKAN tepat setelah teks terakhir pesan assistant sebelumnya tanpa mengulang bagian yang sudah ditulis.',
+    '2. Jika sedang di dalam <file path="..."> atau <patch path="...">, langsung teruskan isi kode sisanya lalu tutup tagnya. Jangan tulis ulang tag pembuka.',
+    '3. Jangan mengeluarkan tag <read_file> atau <search_code> pada giliran lanjutan ini.',
+    '4. Jika sebenarnya jawaban sudah lengkap, cukup tulis satu kalimat singkat penutup tanpa mengarang isi baru.',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  const historyWithPartial: ChatMessage[] = [
-    ...priorHistory,
-    {
-      id: 'partial-continue-anchor',
-      role: 'assistant',
-      content: partialAssistantContent,
-      createdAt: Date.now(),
-    },
-  ];
+  // Mode raw: tetap gunakan alur placeholder lama agar template kustom tetap berjalan.
+  if (config.mode === 'raw') {
+    const historyWithPartial: ChatMessage[] = [
+      ...priorHistory,
+      {
+        id: 'partial-continue-anchor',
+        role: 'assistant',
+        content: partialAssistantContent,
+        createdAt: Date.now(),
+      },
+    ];
+    return buildOpenRouterPayload(
+      config,
+      historyWithPartial,
+      continuationInstruction,
+      workspaceFiles,
+      attachedPaths
+    );
+  }
 
-  return buildOpenRouterPayload(
-    config,
-    historyWithPartial,
+  // Mode Form Builder: parse headers & extraFields lewat buildOpenRouterPayload tanpa melampirkan ulang
+  // file di pesan lanjutan; lalu tempelkan konteks workspace ke pesan user ASLI tepat sebelum jawaban parsial.
+  const baseResult = buildOpenRouterPayload(
+    { ...config, autoIncludeWorkspaceContext: false },
+    priorHistory,
     continuationInstruction,
     workspaceFiles,
-    attachedPaths
+    []
   );
+  if (baseResult.error) return baseResult;
+
+  const sandboxEnabled = config.sandboxIndexMode !== false;
+  const indexText =
+    config.autoIncludeWorkspaceContext && sandboxEnabled
+      ? buildWorkspaceTreeIndex(workspaceFiles, attachedPaths)
+      : '';
+  const filesContextText = config.autoIncludeWorkspaceContext
+    ? buildWorkspaceContextText(workspaceFiles, attachedPaths)
+    : '';
+  const contextSegments: string[] = [];
+  if (indexText) contextSegments.push(indexText);
+  if (filesContextText) contextSegments.push(`Isi file terlampir:\n\n${filesContextText}`);
+  const combinedWorkspaceContext = contextSegments.join('\n\n');
+
+  const rawMessages = Array.isArray(baseResult.payload.messages)
+    ? ([...baseResult.payload.messages] as Array<{ role: 'system' | 'user' | 'assistant'; content: string }>)
+    : [];
+
+  // Pisahkan pesan lanjutan di akhir, selipkan konteks workspace ke pesan user terakhir sebelum lanjutan,
+  // lalu pastikan jawaban parsial assistant selalu ikut tepat sebelum instruksi lanjutan.
+  const continuationMsg = rawMessages.pop();
+  if (combinedWorkspaceContext) {
+    let lastUserIdx = -1;
+    for (let i = rawMessages.length - 1; i >= 0; i--) {
+      if (rawMessages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx !== -1) {
+      rawMessages[lastUserIdx] = {
+        ...rawMessages[lastUserIdx],
+        content: `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${rawMessages[lastUserIdx].content}`,
+      };
+    } else {
+      rawMessages.push({
+        role: 'user',
+        content: `${combinedWorkspaceContext}\n\n---\n\nLanjutkan jawaban sebelumnya.`,
+      });
+    }
+  }
+
+  rawMessages.push({
+    role: 'assistant',
+    content: partialAssistantContent,
+  });
+  if (continuationMsg) {
+    rawMessages.push(continuationMsg);
+  }
+
+  const nextPayload = { ...baseResult.payload, messages: rawMessages };
+  const addedContextTokens =
+    (combinedWorkspaceContext ? estimateTokens(combinedWorkspaceContext) + 12 : 0) +
+    estimateTokens(partialAssistantContent) +
+    4;
+  const maxContextTokens = baseResult.contextUsage?.maxContextTokens ?? (config.maxContextTokens || 1_000_000);
+  const nextTotal = (baseResult.contextUsage?.totalTokens ?? 0) + addedContextTokens;
+
+  return {
+    payload: nextPayload,
+    customHeaders: baseResult.customHeaders,
+    contextUsage: baseResult.contextUsage
+      ? {
+          ...baseResult.contextUsage,
+          indexTokens: indexText ? estimateTokens(indexText) + 8 : 0,
+          filesTokens: filesContextText ? estimateTokens(filesContextText) + 12 : 0,
+          historyTokens: baseResult.contextUsage.historyTokens + estimateTokens(partialAssistantContent) + 4,
+          totalTokens: nextTotal,
+          percentUsed: Math.min(100, (nextTotal / maxContextTokens) * 100),
+        }
+      : undefined,
+  };
 }

@@ -387,13 +387,13 @@ export async function sendOpenRouterPayload(
 
     if (!fullContent.trim()) {
       if (fullReasoning.trim()) {
-        fullContent = fullReasoning;
-        callbacks.onChunk(fullReasoning);
-      } else {
         throw new Error(
-          'Model tidak mengirimkan teks jawaban (respons kosong). Jika payload besar atau memakai model :free, coba aktifkan Mode Sandbox Ringan atau pilih model lain.'
+          'Model berhenti setelah proses berpikir (reasoning) tanpa mengirim teks jawaban akhir — biasanya karena batas max_tokens habis saat berpikir. Naikkan Max Tokens di Pengaturan atau pilih model lain.'
         );
       }
+      throw new Error(
+        'Model tidak mengirimkan teks jawaban (respons kosong). Jika payload besar atau memakai model :free, coba aktifkan Mode Sandbox Ringan atau pilih model lain.'
+      );
     }
 
     return {
