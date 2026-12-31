@@ -9,7 +9,6 @@ import {
   Cloud,
   Code2,
   FileDiff,
-  FileText,
   FolderTree,
   KeyRound,
   Paperclip,
@@ -18,12 +17,12 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
-  Terminal,
   Trash2,
   Wand2,
   X,
 } from 'lucide-react';
 import { PromptPresetPanel } from './PromptPresetPanel';
+import { PROMPT_PRESETS } from '../data/promptPresets';
 import type {
   ChatMessage,
   ContextUsageInfo,
@@ -78,23 +77,7 @@ const QUICK_MODELS = [
   { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1' },
 ];
 
-const STARTER_PROMPTS = [
-  {
-    icon: Code2,
-    title: 'Perbaiki & rapikan file',
-    prompt: 'Tinjau kode proyek di sandbox, perbaiki potensi bug, dan berikan versi lengkap yang lebih rapi.',
-  },
-  {
-    icon: FileText,
-    title: 'Lengkapi README proyek',
-    prompt: 'Perbarui README.md agar menjelaskan arsitektur proyek, cara instalasi, dan contoh penggunaan.',
-  },
-  {
-    icon: Terminal,
-    title: 'Buat modul helper baru',
-    prompt: 'Buatkan file helper baru yang rapi dan sesuai konvensi proyek ini.',
-  },
-];
+const FEATURED_PRESET_IDS = ['setup-android', 'bug-fix', 'doc-readme'];
 
 export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -107,6 +90,11 @@ export function ChatPanel(props: ChatPanelProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [isEnhancing, setIsEnhancing] = useState(false);
   const enhanceAbortRef = useRef<AbortController | null>(null);
+
+  const featuredPresets = useMemo(
+    () => PROMPT_PRESETS.filter((p) => FEATURED_PRESET_IDS.includes(p.id)),
+    []
+  );
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -276,26 +264,60 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             )}
 
-            <div className="mt-6 grid gap-3 sm:grid-cols-3">
-              {STARTER_PROMPTS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.title}
-                    type="button"
-                    onClick={() => props.onInputChange(item.prompt)}
-                    className="group flex flex-col items-start rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-indigo-400 hover:bg-indigo-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-500 dark:hover:bg-indigo-950"
-                  >
-                    <Icon className="mb-2.5 h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                    <span className="text-[13.5px] font-semibold text-slate-900 dark:text-white">
-                      {item.title}
-                    </span>
-                    <span className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-slate-500 dark:text-slate-400">
-                      {item.prompt}
-                    </span>
-                  </button>
-                );
-              })}
+            <div className="mt-6">
+              <div className="mb-2.5 flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-slate-700 dark:text-slate-200">
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>Preset Prompt Unggulan</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPresetPanelOpen(true)}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline dark:text-indigo-400 dark:hover:text-indigo-300"
+                >
+                  <span>Buka Semua Preset ({PROMPT_PRESETS.length} template)</span>
+                  <span aria-hidden="true">&rarr;</span>
+                </button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-3">
+                {featuredPresets.map((item) => {
+                  const Icon = item.icon;
+                  const isApk = item.category === 'apk';
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        props.onInputChange(item.prompt);
+                        textareaRef.current?.focus();
+                      }}
+                      className="group flex flex-col items-start rounded-xl border border-slate-200 bg-white p-3.5 text-left transition-all hover:border-indigo-400 hover:bg-indigo-50/50 hover:shadow-xs dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/40"
+                    >
+                      <div className="mb-2 flex w-full items-center justify-between">
+                        <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
+                          <Icon className="h-4 w-4" />
+                        </div>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
+                            isApk
+                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                          }`}
+                        >
+                          {isApk ? 'Build APK' : 'Kualitas'}
+                        </span>
+                      </div>
+                      <span className="text-[13px] font-semibold text-slate-900 group-hover:text-indigo-600 dark:text-white dark:group-hover:text-indigo-400">
+                        {item.label}
+                      </span>
+                      <span className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {item.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">

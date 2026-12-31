@@ -14,6 +14,7 @@
 import {
   Bell,
   Bug,
+  FileText,
   FlaskConical,
   Gauge,
   Image,
@@ -371,5 +372,28 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 ## Aturan
 - Jangan mengubah kode produksi hanya agar mudah dites; bila perlu, sarankan refactor terpisah.
 - Mock hanya batas eksternal (jaringan, waktu, angka acak) — bukan logika internal.`,
+  },
+  {
+    id: 'doc-readme',
+    category: 'kualitas',
+    label: 'Lengkapi README & Docs',
+    description: 'README profesional: arsitektur, instalasi, skrip npm, dan konfigurasi env.',
+    icon: FileText,
+    prompt: `Perbarui file README.md proyek ini agar informatif, terstruktur, dan siap dipublikasikan.
+
+## Konteks
+- Tinjau file konfigurasi dan kode saat ini di sandbox untuk menangkap struktur asli.
+- Target pembaca: Pengembang baru / kolaborator tim.
+
+## Tugas
+1. Tulis ringkasan proyek yang jelas, tujuan utama, dan fitur unggulan.
+2. Jelaskan stack teknologi dan arsitektur folder proyek.
+3. Cantumkan prasyarat sistem, langkah instalasi, dan file variabel lingkungan (.env.example).
+4. Buat tabel skrip npm beserta fungsi masing-masing perintah.
+5. Tambahkan alur singkat kontribusi kode dan tata cara build rilis.
+
+## Aturan
+- Gunakan bahasa Indonesia yang baku dan format Markdown yang rapi.
+- Sesuaikan instruksi instalasi dan skrip persis dengan package.json yang ada.`,
   },
 ];
