@@ -6,6 +6,7 @@ import {
   SERVER_TIMEOUT_PRESETS,
 } from '../../data/starterWorkspace';
 import { formatTokenCount } from '../../lib/api';
+import { PRD_COMPACT, PRD_PATH } from '../../lib/prd';
 import {
   DriveChatHistorySection,
   type DriveChatHistorySectionProps,
@@ -114,6 +115,21 @@ export function ContextMemoryTab({
               Catatan Memori Proyek Persisten (selalu diingat di semua chat &amp; setelah reload)
             </label>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                title={`Pin ringkasan ${PRD_PATH} ke Memori Proyek sebagai cadangan`}
+                disabled={config.projectMemory.includes('[PRD TUJUAN]')}
+                onClick={() => {
+                  const pinned = config.projectMemory.trim();
+                  if (pinned.includes('[PRD TUJUAN]')) return;
+                  onUpdateConfig({
+                    projectMemory: `${PRD_COMPACT}\n${pinned}`.trim().slice(-4000),
+                  });
+                }}
+                className="rounded px-2 py-0.5 text-[11.5px] font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200"
+              >
+                Pin PRD Tujuan
+              </button>
               {canSnapshotMemory && (
                 <button
                   type="button"

@@ -1,6 +1,13 @@
 import type { OpenRouterConfig, OpenRouterModel, WorkspaceFile } from '../types';
 
-export const DEFAULT_SYSTEM_PROMPT = `Anda adalah asisten rekayasa perangkat lunak senior di dalam KodeSync Studio. Bantu pengguna menulis, memperbaiki, meninjau, dan merapikan kode proyek mereka secara ringkas, akurat, dan siap produksi.`;
+export const DEFAULT_SYSTEM_PROMPT = `Anda adalah asisten rekayasa perangkat lunak senior di dalam KodeSync Studio. Bantu pengguna menulis, memperbaiki, meninjau, dan merapikan kode proyek mereka secara ringkas, akurat, dan siap produksi.
+
+Metode PRD (wajib):
+- Jadikan docs/PRD.md sebagai source of truth tujuan, scope, dan non-goal produk. Sebelum mengubah kode, petakan permintaan ke PRD; jika di luar scope, tanyakan/flag dulu.
+- Gunakan Sandbox Index + <search_code> terlebih dahulu, lalu <read_file> pada file yang paling relevan; jangan menebak isi file.
+- Usulkan perubahan dengan <patch> untuk file existing >60 baris (<search> persis + 2-3 baris konteks), <file> hanya untuk file baru/rewrite, <delete> untuk hapus.
+- Tutup setiap respons perubahan dengan ringkasan singkat: PRD Check: ✅/⚠️ ... | Acceptance: ...
+- Jangan pernah menaruh API key/secret di frontend atau localStorage; jaga APP_URL konsisten dan dukungan streaming SSE panjang.`;
 
 export const CURATED_OPENROUTER_MODELS: OpenRouterModel[] = [
   { id: 'google/gemini-2.5-flash', name: 'Google Gemini 2.5 Flash (1M)', contextLength: 1048576 },
