@@ -7,7 +7,7 @@
  *   state React secara sinkron. Ini mencegah bug "stale closure" saat beberapa
  *   patch diterapkan berurutan ke file yang sama (mis. tombol Terapkan Semua).
  */
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type {
   ChatMessage,
   OpenRouterConfig,
@@ -46,10 +46,10 @@ export function useWorkspaceFiles({
    * satu tick (mis. loop Terapkan Semua) karena pembacaan berikutnya selalu
    * memakai `filesRef.current` yang sudah terbarui.
    */
-  const commitFiles = (next: WorkspaceFile[]): void => {
+  const commitFiles = useCallback((next: WorkspaceFile[]): void => {
     filesRef.current = next;
     setFiles(next);
-  };
+  }, []);
 
   const changes = useMemo(() => getFileChanges(files), [files]);
   const activeFile = useMemo(
@@ -61,26 +61,32 @@ export function useWorkspaceFiles({
     [files]
   );
 
-  const handleSelectFile = (path: string): void => {
-    setActiveFilePath(path);
-    setPreviewEdit(null);
-    onOpenEditorTab('editor');
-    if (window.innerWidth < 1024) {
-      onCloseMobileSidebar();
-    }
-  };
+  const handleSelectFile = useCallback(
+    (path: string): void => {
+      setActiveFilePath(path);
+      setPreviewEdit(null);
+      onOpenEditorTab('editor');
+      if (window.innerWidth < 1024) {
+        onCloseMobileSidebar();
+      }
+    },
+    [onOpenEditorTab, onCloseMobileSidebar]
+  );
 
-  const handleSelectDiffFile = (path: string): void => {
-    setActiveFilePath(path);
-    setPreviewEdit(null);
-    onOpenEditorTab('diff');
-  };
+  const handleSelectDiffFile = useCallback(
+    (path: string): void => {
+      setActiveFilePath(path);
+      setPreviewEdit(null);
+      onOpenEditorTab('diff');
+    },
+    [onOpenEditorTab]
+  );
 
-  const handleToggleAttach = (path: string): void => {
+  const handleToggleAttach = useCallback((path: string): void => {
     setAttachedPaths((prev) =>
       prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
     );
-  };
+  }, []);
 
   const handleAttachAllFiles = (
     config: OpenRouterConfig,
@@ -134,9 +140,9 @@ export function useWorkspaceFiles({
     });
   };
 
-  const handleClearAttachedFiles = (): void => {
+  const handleClearAttachedFiles = useCallback((): void => {
     setAttachedPaths([]);
-  };
+  }, []);
 
   const handleCreateFile = (path: string): void => {
     const current = filesRef.current;
@@ -168,109 +174,121 @@ export function useWorkspaceFiles({
     onOpenEditorTab('editor');
   };
 
-  const handleUpdateFileContent = (path: string, content: string): void => {
-    commitFiles(filesRef.current.map((f) => (f.path === path ? { ...f, content } : f)));
-  };
+  const handleUpdateFileContent = useCallback(
+    (path: string, content: string): void => {
+      commitFiles(filesRef.current.map((f) => (f.path === path ? { ...f, content } : f)));
+    },
+    [commitFiles]
+  );
 
-  const handleDeleteFile = (path: string): void => {
-    const current = filesRef.current;
-    const target = current.find((f) => f.path === path);
-    if (!target) return;
+  const handleDeleteFile = useCallback(
+    (path: string): void => {
+      const current = filesRef.current;
+      const target = current.find((f) => f.path === path);
+      if (!target) return;
 
-    const next =
-      target.baseContent === null
-        ? current.filter((f) => f.path !== path)
-        : current.map((f) => (f.path === path ? { ...f, deleted: true } : f));
+      const next =
+        target.baseContent === null
+          ? current.filter((f) => f.path !== path)
+          : current.map((f) => (f.path === path ? { ...f, deleted: true } : f));
 
-    commitFiles(next);
-    setAttachedPaths((prev) => prev.filter((p) => p !== path));
-    setActiveFilePath((prev) => (prev === path ? null : prev));
-  };
-
-  const handleRevertFile = (path: string): void => {
-    const current = filesRef.current;
-    const target = current.find((f) => f.path === path);
-    if (!target) return;
-
-    if (target.baseContent === null) {
-      commitFiles(current.filter((f) => f.path !== path));
+      commitFiles(next);
       setAttachedPaths((prev) => prev.filter((p) => p !== path));
       setActiveFilePath((prev) => (prev === path ? null : prev));
-    } else {
-      commitFiles(
-        current.map((f) =>
-          f.path === path ? { ...f, content: f.baseContent ?? '', deleted: false } : f
-        )
-      );
-    }
+    },
+    [commitFiles]
+  );
 
-    pushToast({ type: 'info', title: `Perubahan pada ${path} dibatalkan` });
-  };
+  const handleRevertFile = useCallback(
+    (path: string): void => {
+      const current = filesRef.current;
+      const target = current.find((f) => f.path === path);
+      if (!target) return;
 
-  const applyEditToWorkspace = (
-    edit: ProposedFileEdit
-  ): { ok: boolean; error?: string; appliedPatches?: number; failedPatches?: number } => {
-    const current = filesRef.current;
+      if (target.baseContent === null) {
+        commitFiles(current.filter((f) => f.path !== path));
+        setAttachedPaths((prev) => prev.filter((p) => p !== path));
+        setActiveFilePath((prev) => (prev === path ? null : prev));
+      } else {
+        commitFiles(
+          current.map((f) =>
+            f.path === path ? { ...f, content: f.baseContent ?? '', deleted: false } : f
+          )
+        );
+      }
 
-    if (edit.action === 'delete') {
-      const target = current.find((f) => f.path === edit.path);
-      if (target) {
-        const next =
-          target.baseContent === null
-            ? current.filter((f) => f.path !== edit.path)
-            : current.map((f) => (f.path === edit.path ? { ...f, deleted: true } : f));
+      pushToast({ type: 'info', title: `Perubahan pada ${path} dibatalkan` });
+    },
+    [commitFiles, pushToast]
+  );
+
+  const applyEditToWorkspace = useCallback(
+    (
+      edit: ProposedFileEdit
+    ): { ok: boolean; error?: string; appliedPatches?: number; failedPatches?: number } => {
+      const current = filesRef.current;
+
+      if (edit.action === 'delete') {
+        const target = current.find((f) => f.path === edit.path);
+        if (target) {
+          const next =
+            target.baseContent === null
+              ? current.filter((f) => f.path !== edit.path)
+              : current.map((f) => (f.path === edit.path ? { ...f, deleted: true } : f));
+          commitFiles(next);
+        }
+        setAttachedPaths((prev) => prev.filter((p) => p !== edit.path));
+        setActiveFilePath((prev) => (prev === edit.path ? null : prev));
+        return { ok: true };
+      }
+
+      if (edit.action === 'patch') {
+        const idx = current.findIndex((f) => f.path === edit.path && !f.deleted);
+        if (idx === -1) {
+          return {
+            ok: false,
+            error: `File ${edit.path} tidak ditemukan di workspace untuk ditambal.`,
+          };
+        }
+
+        const patchRes = applyPatchBlocksToContent(current[idx].content, edit.patches || []);
+        if (patchRes.appliedCount === 0) {
+          return {
+            ok: false,
+            error:
+              patchRes.firstError ||
+              `Tidak ada blok <search> yang cocok dengan isi ${edit.path}.`,
+            appliedPatches: 0,
+            failedPatches: patchRes.failedCount,
+          };
+        }
+
+        const next = [...current];
+        next[idx] = { ...next[idx], content: patchRes.content, deleted: false };
         commitFiles(next);
-      }
-      setAttachedPaths((prev) => prev.filter((p) => p !== edit.path));
-      setActiveFilePath((prev) => (prev === edit.path ? null : prev));
-      return { ok: true };
-    }
-
-    if (edit.action === 'patch') {
-      const idx = current.findIndex((f) => f.path === edit.path && !f.deleted);
-      if (idx === -1) {
+        setActiveFilePath(edit.path);
         return {
-          ok: false,
-          error: `File ${edit.path} tidak ditemukan di workspace untuk ditambal.`,
-        };
-      }
-
-      const patchRes = applyPatchBlocksToContent(current[idx].content, edit.patches || []);
-      if (patchRes.appliedCount === 0) {
-        return {
-          ok: false,
-          error:
-            patchRes.firstError ||
-            `Tidak ada blok <search> yang cocok dengan isi ${edit.path}.`,
-          appliedPatches: 0,
+          ok: true,
+          appliedPatches: patchRes.appliedCount,
           failedPatches: patchRes.failedCount,
+          error: patchRes.firstError,
         };
       }
 
+      // upsert
+      const idx = current.findIndex((f) => f.path === edit.path);
       const next = [...current];
-      next[idx] = { ...next[idx], content: patchRes.content, deleted: false };
+      if (idx === -1) {
+        next.push({ path: edit.path, content: edit.content, baseContent: null });
+      } else {
+        next[idx] = { ...next[idx], content: edit.content, deleted: false };
+      }
       commitFiles(next);
       setActiveFilePath(edit.path);
-      return {
-        ok: true,
-        appliedPatches: patchRes.appliedCount,
-        failedPatches: patchRes.failedCount,
-        error: patchRes.firstError,
-      };
-    }
-
-    // upsert
-    const idx = current.findIndex((f) => f.path === edit.path);
-    const next = [...current];
-    if (idx === -1) {
-      next.push({ path: edit.path, content: edit.content, baseContent: null });
-    } else {
-      next[idx] = { ...next[idx], content: edit.content, deleted: false };
-    }
-    commitFiles(next);
-    setActiveFilePath(edit.path);
-    return { ok: true };
-  };
+      return { ok: true };
+    },
+    [commitFiles]
+  );
 
   const applyPulledWorkspace = (
     pulledFiles: WorkspaceFile[],

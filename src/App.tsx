@@ -9,7 +9,7 @@
  * - useChatStream (streaming chat, Sandbox <read_file>, Memori Lv.3, proposed edits)
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import type { SettingsTab } from './types';
 import {
   buildOpenRouterPayload,
@@ -35,6 +35,13 @@ import { SettingsModal } from './components/SettingsModal';
 import { ProviderModal } from './components/ProviderModal';
 import { LoginPage } from './components/LoginPage';
 import { NewBranchModal, NewRepoModal } from './components/GitHubModals';
+
+// Wrapper memo: cabang UI yang propnya stabil tidak ikut me-render ulang
+// setiap ketikan di kotak chat / setiap chunk streaming.
+const MemoizedTopBar = memo(TopBar);
+const MemoizedChatPanel = memo(ChatPanel);
+const MemoizedEditorAndDiffPanel = memo(EditorAndDiffPanel);
+const MemoizedToastStack = memo(ToastStack);
 
 export default function App() {
   const { darkMode, toggleTheme } = useTheme();
@@ -183,6 +190,103 @@ export default function App() {
     pushToast,
   });
 
+  // Callback stabil — prasyarat agar wrapper memo di atas efektif.
+  const handleToggleSidebar = useCallback((): void => {
+    setSidebarOpen((v) => !v);
+  }, []);
+
+  const handleToggleEditor = useCallback((): void => {
+    setEditorOpen((v) => !v);
+  }, []);
+
+  const handleCloseEditor = useCallback((): void => {
+    setEditorOpen(false);
+  }, []);
+
+  const handleOpenFilesDrawer = useCallback((): void => {
+    setSidebarOpen(true);
+  }, []);
+
+  const handleLogout = useCallback((): void => {
+    void auth.handleAppLogout();
+  }, [auth.handleAppLogout]);
+
+  const handleSelectModel = useCallback(
+    (modelId: string): void => {
+      provState.handleUpdateConfig({ model: modelId });
+    },
+    [provState.handleUpdateConfig]
+  );
+
+  const handleClearPreviewEdit = useCallback((): void => {
+    workspace.setPreviewEdit(null);
+  }, [workspace.setPreviewEdit]);
+
+  const handleSignInDrive = useCallback((): void => {
+    void driveChat.handleDriveSignIn();
+  }, [driveChat.handleDriveSignIn]);
+
+  const handleRestoreActiveDriveChat = useCallback((): void => {
+    if (driveChat.activeDriveFile) {
+      void driveChat.loadFromDriveFile(driveChat.activeDriveFile.fileId);
+    }
+  }, [driveChat.activeDriveFile, driveChat.loadFromDriveFile]);
+
+  // Objek props riwayat Drive distabilkan agar tidak memecah memoisasi
+  // SettingsModal/section anak hanya karena referensi objek literal berubah.
+  const driveHistory = useMemo(
+    () => ({
+      isCheckingAuth: driveChat.isCheckingAuth,
+      needsAuth: driveChat.needsAuth,
+      driveConnected: driveChat.driveConnected,
+      driveUser: driveChat.driveUser,
+      isSigningIn: driveChat.isSigningIn,
+      authNotice: driveChat.authNotice,
+      driveFiles: driveChat.driveFiles,
+      isLoadingFiles: driveChat.isLoadingFiles,
+      isSyncingDrive: driveChat.isSyncingDrive,
+      driveError: driveChat.driveError,
+      lastDriveSyncedAt: driveChat.lastDriveSyncedAt,
+      autoSaveDrive: driveChat.autoSaveDrive,
+      activeRepoKey: driveChat.activeRepoKey,
+      activeFileName: driveChat.activeFileName,
+      activeDriveFile: driveChat.activeDriveFile,
+      currentMessageCount: chat.messages.length,
+      onSignIn: () => void driveChat.handleDriveSignIn(),
+      onLogout: () => void driveChat.handleDriveLogout(),
+      onRefreshFiles: () => void driveChat.refreshDriveFiles(),
+      onSaveToDrive: driveChat.requestSaveToDrive,
+      onLoadFromDriveFile: (fileId: string) => void driveChat.loadFromDriveFile(fileId),
+      onToggleAutoSave: driveChat.requestToggleAutoSaveDrive,
+      onDeleteDriveFile: driveChat.requestDeleteDriveFile,
+    }),
+    [
+      driveChat.isCheckingAuth,
+      driveChat.needsAuth,
+      driveChat.driveConnected,
+      driveChat.driveUser,
+      driveChat.isSigningIn,
+      driveChat.authNotice,
+      driveChat.driveFiles,
+      driveChat.isLoadingFiles,
+      driveChat.isSyncingDrive,
+      driveChat.driveError,
+      driveChat.lastDriveSyncedAt,
+      driveChat.autoSaveDrive,
+      driveChat.activeRepoKey,
+      driveChat.activeFileName,
+      driveChat.activeDriveFile,
+      chat.messages.length,
+      driveChat.handleDriveSignIn,
+      driveChat.handleDriveLogout,
+      driveChat.refreshDriveFiles,
+      driveChat.requestSaveToDrive,
+      driveChat.loadFromDriveFile,
+      driveChat.requestToggleAutoSaveDrive,
+      driveChat.requestDeleteDriveFile,
+    ]
+  );
+
   // Hitung pemakaian context token live (hingga 1.000.000 token)
   const contextUsage = useMemo(
     () =>
@@ -255,20 +359,20 @@ export default function App() {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <TopBar
+      <MemoizedTopBar
         darkMode={darkMode}
         onToggleTheme={toggleTheme}
         sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleSidebar={handleToggleSidebar}
         editorOpen={editorOpen}
-        onToggleEditor={() => setEditorOpen((v) => !v)}
+        onToggleEditor={handleToggleEditor}
         providerName={provState.config.providerName}
         modelName={provState.config.model}
         connectedRepo={github.connectedRepo}
         changeCount={workspace.changes.length}
         user={auth.appUser}
         onOpenSettings={openSettings}
-        onLogout={() => void auth.handleAppLogout()}
+        onLogout={handleLogout}
       />
 
       {/* Main Workspace: Chat utama lapang ala Gemini + panel samping on-demand.
@@ -308,7 +412,7 @@ export default function App() {
           </>
         )}
 
-        <ChatPanel
+        <MemoizedChatPanel
           messages={chat.messages}
           inputValue={chat.chatInput}
           onInputChange={chat.setChatInput}
@@ -327,8 +431,8 @@ export default function App() {
           onToggleAttach={workspace.handleToggleAttach}
           onClearAttachedFiles={workspace.handleClearAttachedFiles}
           onActivateLightweightSandbox={handleActivateLightweightSandbox}
-          onSelectModel={(modelId) => provState.handleUpdateConfig({ model: modelId })}
-          onOpenFilesDrawer={() => setSidebarOpen(true)}
+          onSelectModel={handleSelectModel}
+          onOpenFilesDrawer={handleOpenFilesDrawer}
           onOpenSettingsTab={openSettings}
           onPreviewProposedEdit={chat.handlePreviewProposedEdit}
           onApplyProposedEdit={chat.handleApplyProposedEdit}
@@ -337,12 +441,8 @@ export default function App() {
           isSigningInDrive={driveChat.isSigningIn}
           driveSavedRepoCount={driveChat.driveFiles.length}
           activeDriveRepoFile={driveChat.activeDriveFile}
-          onSignInDrive={() => void driveChat.handleDriveSignIn()}
-          onRestoreActiveDriveChat={() => {
-            if (driveChat.activeDriveFile) {
-              void driveChat.loadFromDriveFile(driveChat.activeDriveFile.fileId);
-            }
-          }}
+          onSignInDrive={handleSignInDrive}
+          onRestoreActiveDriveChat={handleRestoreActiveDriveChat}
         />
 
         {editorOpen && (
@@ -352,12 +452,12 @@ export default function App() {
               className="fixed inset-0 z-30 bg-slate-950/30 backdrop-blur-[1px] lg:hidden"
             />
             <div className="fixed inset-y-0 right-0 z-40 w-full max-w-xl shrink-0 shadow-xl lg:static lg:z-auto lg:w-[44%] lg:max-w-[640px] lg:shadow-none">
-              <EditorAndDiffPanel
+              <MemoizedEditorAndDiffPanel
                 activeTab={rightTab}
                 onChangeTab={setRightTab}
                 activeFile={workspace.activeFile}
                 previewEdit={workspace.previewEdit}
-                onClearPreviewEdit={() => workspace.setPreviewEdit(null)}
+                onClearPreviewEdit={handleClearPreviewEdit}
                 onApplyPreviewEdit={handleApplyPreviewEdit}
                 isAttached={
                   workspace.activeFilePath
@@ -368,7 +468,7 @@ export default function App() {
                 onUpdateFileContent={workspace.handleUpdateFileContent}
                 onRevertFile={workspace.handleRevertFile}
                 onDeleteFile={workspace.handleDeleteFile}
-                onClose={() => setEditorOpen(false)}
+                onClose={handleCloseEditor}
               />
             </div>
           </>
@@ -463,31 +563,7 @@ export default function App() {
         onOpenNewBranchModal={() => github.setNewBranchModalOpen(true)}
         onSelectDiffFile={workspace.handleSelectDiffFile}
         onRevertFile={workspace.handleRevertFile}
-        driveHistory={{
-          isCheckingAuth: driveChat.isCheckingAuth,
-          needsAuth: driveChat.needsAuth,
-          driveConnected: driveChat.driveConnected,
-          driveUser: driveChat.driveUser,
-          isSigningIn: driveChat.isSigningIn,
-          authNotice: driveChat.authNotice,
-          driveFiles: driveChat.driveFiles,
-          isLoadingFiles: driveChat.isLoadingFiles,
-          isSyncingDrive: driveChat.isSyncingDrive,
-          driveError: driveChat.driveError,
-          lastDriveSyncedAt: driveChat.lastDriveSyncedAt,
-          autoSaveDrive: driveChat.autoSaveDrive,
-          activeRepoKey: driveChat.activeRepoKey,
-          activeFileName: driveChat.activeFileName,
-          activeDriveFile: driveChat.activeDriveFile,
-          currentMessageCount: chat.messages.length,
-          onSignIn: () => void driveChat.handleDriveSignIn(),
-          onLogout: () => void driveChat.handleDriveLogout(),
-          onRefreshFiles: () => void driveChat.refreshDriveFiles(),
-          onSaveToDrive: driveChat.requestSaveToDrive,
-          onLoadFromDriveFile: (fileId) => void driveChat.loadFromDriveFile(fileId),
-          onToggleAutoSave: driveChat.requestToggleAutoSaveDrive,
-          onDeleteDriveFile: driveChat.requestDeleteDriveFile,
-        }}
+        driveHistory={driveHistory}
       />
 
       {/* Modal Tambah/Edit Provider Multi-Gateway (khusus Admin) */}
@@ -525,7 +601,7 @@ export default function App() {
         onSubmit={github.handleCreateBranchSubmit}
       />
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <MemoizedToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

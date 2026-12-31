@@ -37,6 +37,21 @@ import type { PushToastFn } from './useToasts';
 const READ_FILE_TAG_RE = /<read_file\b[^>]*\/?>(?:[\s\S]*?<\/read_file>)?/gi;
 const stripReadFileTags = (text: string): string => text.replace(READ_FILE_TAG_RE, '');
 
+const SANDBOX_LIMIT_NOTICE =
+  'Model meminta membaca file tambahan, tetapi batas konteks Sandbox tercapai. Persempit lampiran atau aktifkan Mode Sandbox Ringan, lalu kirim ulang.';
+
+/**
+ * Bersihkan tag <read_file> dari konten yang ditampilkan ke UI. Dipakai di
+ * jalur sukses MAUPUN jalur abort/error agar tag internal tidak pernah bocor.
+ * Jika setelah dibersihkan konten menjadi kosong padahal semula ada tag
+ * (model hanya sempat meminta baca file), tampilkan pesan penjelasan.
+ */
+const toDisplayContent = (raw: string): string => {
+  const stripped = stripReadFileTags(raw);
+  if (stripped.trim()) return stripped;
+  return stripped !== raw ? SANDBOX_LIMIT_NOTICE : stripped;
+};
+
 export interface ApplyWorkspaceEditResult {
   ok: boolean;
   error?: string;
@@ -155,13 +170,7 @@ export function useChatStream({
       prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
     );
     // Bersihkan tag instruksi <read_file> agar tidak tampil sebagai teks mentah.
-    const strippedContent = stripReadFileTags(cleanContent);
-    const hadReadFileTags = strippedContent !== cleanContent;
-    const displayContent = strippedContent.trim()
-      ? strippedContent
-      : hadReadFileTags
-        ? 'Model meminta membaca file tambahan, tetapi batas konteks Sandbox tercapai. Persempit lampiran atau aktifkan Mode Sandbox Ringan, lalu kirim ulang.'
-        : strippedContent;
+    const displayContent = toDisplayContent(cleanContent);
     const isTruncated =
       Boolean(result.truncated) || detectTruncatedOutput(cleanContent, result.finishReason);
 
@@ -228,7 +237,7 @@ export function useChatStream({
             );
             return {
               ...m,
-              content: merged,
+              content: toDisplayContent(merged),
               truncated: true,
               errorDetail: 'Lanjutan dihentikan sementara.',
               proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
@@ -244,6 +253,7 @@ export function useChatStream({
           const partialEdits = extractProposedEdits(m.content);
           return {
             ...m,
+            content: toDisplayContent(m.content),
             truncated: true,
             errorDetail: 'Streaming dihentikan sementara. Anda bisa melanjutkan bagian yang tersisa.',
             proposedEdits: partialEdits.length > 0 ? partialEdits : m.proposedEdits,
@@ -273,7 +283,7 @@ export function useChatStream({
           }
           return {
             ...m,
-            content: merged || m.content,
+            content: toDisplayContent(merged || m.content),
             reasoningContent:
               err instanceof StreamPartialError
                 ? err.partialReasoning || m.reasoningContent
@@ -474,6 +484,23 @@ export function useChatStream({
     } catch (err) {
       handleStreamCatch(err, assistantId, {});
     } finally {
+      // Persist file yang dimuat Sandbox ke metadata pesan user supaya
+      // "Lanjutkan Respons" & "Retry" membangun payload dengan konteks yang
+      // sama seperti payload asli (file hasil <read_file> ikut terlampir).
+      if (sandboxReadSet.size > 0) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === userMsg.id
+              ? {
+                  ...m,
+                  attachedFiles: Array.from(
+                    new Set([...(m.attachedFiles || []), ...sandboxReadSet])
+                  ),
+                }
+              : m
+          )
+        );
+      }
       abortRef.current = null;
       isStreamingRef.current = false;
       setIsStreaming(false);
