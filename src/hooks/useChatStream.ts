@@ -841,6 +841,16 @@ export function useChatStream({
     setPreviewEdit(edit);
   };
 
+  const handleDismissTruncated = (messageId: string): void => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId
+          ? { ...m, truncated: false, error: false, errorDetail: undefined }
+          : m
+      )
+    );
+  };
+
   const clearMessages = (): void => {
     setMessages([]);
   };
@@ -856,6 +866,7 @@ export function useChatStream({
     isStreaming,
     handleSendMessage,
     handleContinueMessage,
+    handleDismissTruncated,
     handleStopStreaming,
     handleRetryMessage,
     handleApplyProposedEdit,

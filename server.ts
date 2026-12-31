@@ -8,6 +8,7 @@ import { requireAppAuth } from './server/appAuth.ts';
 import { isAllowedRequestOrigin } from './server/oauthHelpers.ts';
 import { createAppAuthRouter } from './server/routes/appAuthRoutes.ts';
 import { createSheetsRouter } from './server/routes/sheetsRoutes.ts';
+import { createDriveChatRouter } from './server/routes/driveChatRoutes.ts';
 import { mountProviderRoutes } from './server/routes/providerRoutes.ts';
 import {
   mountGitHubApiRoutes,
@@ -57,6 +58,7 @@ app.use('/api', requireAppAuth);
 
 // Rute API terproteksi per domain
 app.use('/api/sheets', createSheetsRouter());
+app.use('/api/drive-chat', createDriveChatRouter());
 mountProviderRoutes(app);
 mountGitHubApiRoutes(app);
 

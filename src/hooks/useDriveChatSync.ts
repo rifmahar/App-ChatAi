@@ -1,7 +1,13 @@
 /**
- * useDriveChatSync — sinkronisasi otomatis riwayat chat berbentuk JSON per repositori GitHub
- * ke Google Drive (dengan folder khusus `KodeSync Studio - Chat History`), serta cadangan
- * lokal non-rahasia di browser agar progres tidak hilang saat reload.
+ * useDriveChatSync — sinkronisasi riwayat chat JSON per user (akun login & role)
+ * dan per repositori GitHub di Google Drive.
+ *
+ * Mendukung 2 mode otomatis:
+ * 1. `server-sa` (Otomatis tanpa Sign in with Google): jika admin sudah mengatur
+ *    GOOGLE_DRIVE_CHAT_FOLDER_ID + Service Account, aplikasi langsung mengecek
+ *    file JSON yang cocok dengan sesi login user & memuatnya otomatis.
+ * 2. `oauth` (Google Drive pribadi via Sign in with Google): fallback jika mode
+ *    Service Account belum diatur, tetap menandai file JSON dengan sesi user & role.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
@@ -12,6 +18,7 @@ import type {
   DriveChatFileEntry,
   OpenRouterConfig,
 } from '../types';
+import type { AppUser } from '../lib/api';
 import {
   clearCachedDriveToken,
   getDriveAccessToken,
@@ -23,6 +30,7 @@ import {
   buildDriveChatRecord,
   deleteDriveChatFile,
   DriveAuthExpiredError,
+  isDriveFileMatchingUser,
   listDriveChatFiles,
   normalizeRepoKey,
   readDriveAutoSavePref,
@@ -32,8 +40,20 @@ import {
   upsertDriveChatHistory,
   writeDriveAutoSavePref,
   writeLocalRepoChatCache,
+  type ChatSessionOwner,
 } from '../lib/googleDriveChat';
+import {
+  deleteServerDriveFile,
+  getServerDriveChatStatus,
+  listServerDriveFiles,
+  readServerDriveFile,
+  updateServerDriveFolderId,
+  upsertServerDriveFile,
+  type ServerDriveChatStatus,
+} from '../lib/driveChatClient';
 import type { PushToastFn } from './useToasts';
+
+export type DriveSyncMode = 'server-sa' | 'oauth';
 
 export type DriveConfirmAction =
   | {
@@ -55,6 +75,7 @@ export type DriveConfirmAction =
 
 export interface UseDriveChatSyncOptions {
   appAuthenticated: boolean;
+  appUser: AppUser | null;
   connectedRepo: ConnectedRepoState | null;
   messages: ChatMessage[];
   isStreaming: boolean;
@@ -67,6 +88,7 @@ export interface UseDriveChatSyncOptions {
 
 export function useDriveChatSync({
   appAuthenticated,
+  appUser,
   connectedRepo,
   messages,
   isStreaming,
@@ -76,6 +98,15 @@ export function useDriveChatSync({
   replaceMessages,
   pushToast,
 }: UseDriveChatSyncOptions) {
+  const [driveMode, setDriveMode] = useState<DriveSyncMode>('oauth');
+  const [serverDriveStatus, setServerDriveStatus] = useState<ServerDriveChatStatus>({
+    configured: false,
+    missingEnv: [],
+  });
+  const [isCheckingServerStatus, setIsCheckingServerStatus] = useState(false);
+  const [isSavingFolderConfig, setIsSavingFolderConfig] = useState(false);
+  const [showAllUsersForAdmin, setShowAllUsersForAdmin] = useState(false);
+
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
   const [driveUser, setDriveUser] = useState<User | null>(null);
@@ -90,6 +121,18 @@ export function useDriveChatSync({
   const [autoSaveDrive, setAutoSaveDrive] = useState<boolean>(readDriveAutoSavePref);
   const [confirmAction, setConfirmAction] = useState<DriveConfirmAction | null>(null);
 
+  const sessionOwner: ChatSessionOwner | null = useMemo(
+    () =>
+      appUser
+        ? { id: appUser.id, username: appUser.username, role: appUser.role }
+        : null,
+    [appUser]
+  );
+
+  const isAdmin = appUser?.role === 'admin';
+  const serverModeActive = driveMode === 'server-sa' && serverDriveStatus.configured;
+  const driveConnected = serverModeActive || (!needsAuth && Boolean(driveUser));
+
   const activeRepoKey = useMemo(
     () =>
       connectedRepo
@@ -100,23 +143,26 @@ export function useDriveChatSync({
 
   const activeBranch = connectedRepo?.branch || 'main';
   const activeFileName = useMemo(
-    () => repoKeyToDriveFilename(activeRepoKey),
-    [activeRepoKey]
+    () => repoKeyToDriveFilename(activeRepoKey, appUser?.username),
+    [activeRepoKey, appUser?.username]
   );
 
   const activeDriveFile = useMemo(
     () =>
       driveFiles.find(
-        (f) => f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase()
+        (f) =>
+          f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase() &&
+          isDriveFileMatchingUser(f, sessionOwner)
       ) || null,
-    [driveFiles, activeRepoKey]
+    [driveFiles, activeRepoKey, sessionOwner]
   );
 
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const prevRepoKeyRef = useRef<string | null>(null);
+  const prevUserIdRef = useRef<string | null>(null);
   const prevStreamingRef = useRef(false);
-  const skipNextLocalRestoreRef = useRef(false);
+  const autoLoadedKeyRef = useRef<string | null>(null);
 
   const handleExpiredToken = useCallback((notice?: string): void => {
     clearCachedDriveToken();
@@ -125,7 +171,31 @@ export function useDriveChatSync({
     setAuthNotice(notice || 'Izin sesi Google Drive perlu diperbarui.');
   }, []);
 
-  const refreshDriveFiles = useCallback(
+  const refreshServerFiles = useCallback(
+    async (opts?: { includeAll?: boolean }): Promise<DriveChatFileEntry[]> => {
+      setIsLoadingFiles(true);
+      setDriveError(null);
+      try {
+        const list = await listServerDriveFiles({
+          includeAll: isAdmin && Boolean(opts?.includeAll ?? showAllUsersForAdmin),
+        });
+        setDriveFiles(list);
+        return list;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat daftar file JSON dari Google Drive server.';
+        setDriveError(msg);
+        return [];
+      } finally {
+        setIsLoadingFiles(false);
+      }
+    },
+    [isAdmin, showAllUsersForAdmin]
+  );
+
+  const refreshOAuthFiles = useCallback(
     async (explicitToken?: string): Promise<DriveChatFileEntry[]> => {
       const token = explicitToken || getDriveAccessToken();
       if (!token) {
@@ -136,8 +206,12 @@ export function useDriveChatSync({
       setDriveError(null);
       try {
         const list = await listDriveChatFiles(token);
-        setDriveFiles(list);
-        return list;
+        const scoped =
+          isAdmin && showAllUsersForAdmin
+            ? list
+            : list.filter((f) => isDriveFileMatchingUser(f, sessionOwner));
+        setDriveFiles(scoped);
+        return scoped;
       } catch (err) {
         if (err instanceof DriveAuthExpiredError) {
           handleExpiredToken(err.message);
@@ -151,45 +225,40 @@ export function useDriveChatSync({
         setIsLoadingFiles(false);
       }
     },
-    [handleExpiredToken]
+    [handleExpiredToken, isAdmin, sessionOwner, showAllUsersForAdmin]
   );
 
-  // Pantau status Firebase Auth untuk Google Drive
-  useEffect(() => {
-    const unsubscribe = initDriveAuth(
-      (signedInUser, accessToken) => {
-        setDriveUser(signedInUser);
-        setNeedsAuth(false);
-        setIsCheckingAuth(false);
-        setAuthNotice(null);
-        void refreshDriveFiles(accessToken);
-      },
-      (signedInUser) => {
-        setDriveUser(signedInUser || null);
-        setNeedsAuth(true);
-        setIsCheckingAuth(false);
-        setDriveFiles([]);
+  const refreshDriveFiles = useCallback(
+    async (explicitToken?: string): Promise<DriveChatFileEntry[]> => {
+      if (serverModeActive) {
+        return refreshServerFiles();
       }
-    );
-    return unsubscribe;
-  }, [refreshDriveFiles]);
+      return refreshOAuthFiles(explicitToken);
+    },
+    [refreshOAuthFiles, refreshServerFiles, serverModeActive]
+  );
 
   const loadFromDriveFile = useCallback(
     async (
       fileId: string,
-      options?: { silent?: boolean; explicitToken?: string }
+      options?: { silent?: boolean; explicitToken?: string; forceServer?: boolean }
     ): Promise<boolean> => {
-      const token = options?.explicitToken || getDriveAccessToken();
-      if (!token) {
-        handleExpiredToken();
-        return false;
-      }
+      const useServer = options?.forceServer ?? serverModeActive;
       setIsSyncingDrive(true);
       setDriveError(null);
       try {
-        const record = await readDriveChatHistory(token, fileId);
+        const record = useServer
+          ? await readServerDriveFile(fileId)
+          : await (async () => {
+              const token = options?.explicitToken || getDriveAccessToken();
+              if (!token) {
+                throw new DriveAuthExpiredError();
+              }
+              return readDriveChatHistory(token, fileId);
+            })();
+
         replaceMessages(record.messages);
-        writeLocalRepoChatCache(record);
+        writeLocalRepoChatCache(record, appUser?.username);
         if (record.projectMemory && !config.projectMemory.trim()) {
           setConfig((prev) => ({
             ...prev,
@@ -203,7 +272,9 @@ export function useDriveChatSync({
           pushToast({
             type: 'success',
             title: `Riwayat chat dimuat (${record.messages.length} pesan)`,
-            detail: `Repo: ${record.repoFullName} dari Google Drive`,
+            detail: useServer
+              ? `Otomatis via sesi @${appUser?.username || 'user'} · ${record.repoFullName}`
+              : `Repo: ${record.repoFullName} dari Google Drive`,
           });
         }
         return true;
@@ -223,8 +294,125 @@ export function useDriveChatSync({
         setIsSyncingDrive(false);
       }
     },
-    [config.projectMemory, handleExpiredToken, pushToast, replaceMessages, setConfig]
+    [appUser?.username, config.projectMemory, handleExpiredToken, pushToast, replaceMessages, serverModeActive, setConfig]
   );
+
+  // Periksa status Drive Service Account otomatis saat login user terverifikasi
+  useEffect(() => {
+    if (!appAuthenticated || !appUser) {
+      setDriveFiles([]);
+      setDriveMode('oauth');
+      setServerDriveStatus({ configured: false, missingEnv: [] });
+      setLastDriveSyncedAt(null);
+      autoLoadedKeyRef.current = null;
+      prevUserIdRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const isNewUser = prevUserIdRef.current !== appUser.id;
+    prevUserIdRef.current = appUser.id;
+    if (isNewUser) {
+      autoLoadedKeyRef.current = null;
+    }
+
+    const checkServerDrive = async (): Promise<void> => {
+      if (isNewUser) {
+        setIsCheckingServerStatus(true);
+      }
+      try {
+        const status = await getServerDriveChatStatus();
+        if (cancelled) return;
+        setServerDriveStatus(status);
+        if (status.configured) {
+          setDriveMode('server-sa');
+          setNeedsAuth(false);
+          setIsCheckingAuth(false);
+          setAuthNotice(null);
+          const list = await listServerDriveFiles({
+            includeAll: isAdmin && showAllUsersForAdmin,
+          });
+          if (cancelled) return;
+          setDriveFiles(list);
+
+          const targetKey = `${appUser.id}::${activeRepoKey}`;
+          const matched = list.find(
+            (f) =>
+              f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase() &&
+              isDriveFileMatchingUser(f, {
+                id: appUser.id,
+                username: appUser.username,
+                role: appUser.role,
+              })
+          );
+          if (
+            matched &&
+            messagesRef.current.length === 0 &&
+            autoLoadedKeyRef.current !== targetKey
+          ) {
+            autoLoadedKeyRef.current = targetKey;
+            await loadFromDriveFile(matched.fileId, {
+              silent: false,
+              forceServer: true,
+            });
+          }
+        } else {
+          setDriveMode('oauth');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDriveError(
+            err instanceof Error
+              ? err.message
+              : 'Gagal memeriksa koneksi Google Drive otomatis.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsCheckingServerStatus(false);
+        }
+      }
+    };
+
+    void checkServerDrive();
+    return () => {
+      cancelled = true;
+    };
+  }, [appAuthenticated, appUser, isAdmin, showAllUsersForAdmin, activeRepoKey, loadFromDriveFile]);
+
+  // Pantau status Firebase Auth untuk mode OAuth pribadi (fallback bila Service Account folder belum diatur)
+  useEffect(() => {
+    const unsubscribe = initDriveAuth(
+      (signedInUser, accessToken) => {
+        setDriveUser(signedInUser);
+        setNeedsAuth(false);
+        setIsCheckingAuth(false);
+        setAuthNotice(null);
+        if (!serverModeActive) {
+          void refreshOAuthFiles(accessToken);
+        }
+      },
+      (signedInUser) => {
+        setDriveUser(signedInUser || null);
+        if (!serverModeActive) {
+          setNeedsAuth(true);
+          setDriveFiles([]);
+        }
+        setIsCheckingAuth(false);
+      }
+    );
+    return unsubscribe;
+  }, [refreshOAuthFiles, serverModeActive]);
+
+  // Muat ulang daftar file saat Admin mengubah filter "Semua User"
+  useEffect(() => {
+    if (!appAuthenticated || !isAdmin) return;
+    if (serverModeActive) {
+      void refreshServerFiles({ includeAll: showAllUsersForAdmin });
+    } else if (!needsAuth && getDriveAccessToken()) {
+      void refreshOAuthFiles();
+    }
+  }, [appAuthenticated, isAdmin, needsAuth, refreshOAuthFiles, refreshServerFiles, serverModeActive, showAllUsersForAdmin]);
 
   const executeSaveToDrive = useCallback(
     async (options?: {
@@ -232,29 +420,40 @@ export function useDriveChatSync({
       existingFileId?: string;
       explicitToken?: string;
     }): Promise<boolean> => {
-      const token = options?.explicitToken || getDriveAccessToken();
-      if (!token) {
-        handleExpiredToken();
-        return false;
-      }
       if (messagesRef.current.length === 0) return false;
+
+      const record = buildDriveChatRecord({
+        repoFullName: activeRepoKey,
+        branch: activeBranch,
+        projectMemory: config.projectMemory,
+        attachedPaths,
+        messages: messagesRef.current,
+        owner: sessionOwner,
+      });
+      writeLocalRepoChatCache(record, appUser?.username);
 
       setIsSyncingDrive(true);
       setDriveError(null);
       try {
-        const record = buildDriveChatRecord({
-          repoFullName: activeRepoKey,
-          branch: activeBranch,
-          projectMemory: config.projectMemory,
-          attachedPaths,
-          messages: messagesRef.current,
-        });
-        writeLocalRepoChatCache(record);
-        const savedEntry = await upsertDriveChatHistory(
-          token,
-          record,
-          options?.existingFileId ?? activeDriveFile?.fileId
-        );
+        let savedEntry: DriveChatFileEntry;
+        if (serverModeActive) {
+          savedEntry = await upsertServerDriveFile(
+            record,
+            options?.existingFileId ?? activeDriveFile?.fileId
+          );
+        } else {
+          const token = options?.explicitToken || getDriveAccessToken();
+          if (!token) {
+            handleExpiredToken();
+            return false;
+          }
+          savedEntry = await upsertDriveChatHistory(
+            token,
+            record,
+            options?.existingFileId ?? activeDriveFile?.fileId
+          );
+        }
+
         setDriveFiles((prev) => {
           const filtered = prev.filter((f) => f.fileId !== savedEntry.fileId);
           return [savedEntry, ...filtered];
@@ -263,7 +462,7 @@ export function useDriveChatSync({
         if (!options?.silent) {
           pushToast({
             type: 'success',
-            title: `Riwayat chat disimpan ke Google Drive`,
+            title: 'Riwayat chat disimpan ke Google Drive',
             detail: `${savedEntry.name} (${record.messageCount} pesan)`,
           });
         }
@@ -292,14 +491,67 @@ export function useDriveChatSync({
       activeBranch,
       activeDriveFile?.fileId,
       activeRepoKey,
+      appUser?.username,
       attachedPaths,
       config.projectMemory,
       handleExpiredToken,
       pushToast,
+      serverModeActive,
+      sessionOwner,
     ]
   );
 
-  // Login Google Drive
+  // Simpan konfigurasi Folder ID Google Drive otomatis (khusus Admin)
+  const handleSaveServerFolderId = useCallback(
+    async (rawFolderId: string): Promise<boolean> => {
+      if (!isAdmin) return false;
+      setIsSavingFolderConfig(true);
+      setDriveError(null);
+      try {
+        const status = await updateServerDriveFolderId(rawFolderId);
+        setServerDriveStatus(status);
+        if (status.configured) {
+          setDriveMode('server-sa');
+          setNeedsAuth(false);
+          setAuthNotice(null);
+          const list = await refreshServerFiles();
+          pushToast({
+            type: 'success',
+            title: 'Folder Google Drive otomatis aktif',
+            detail: status.folderName
+              ? `Terhubung ke "${status.folderName}" (${list.length} file JSON).`
+              : `${list.length} file JSON ditemukan untuk akun @${appUser?.username || 'admin'}.`,
+          });
+        } else {
+          setDriveMode('oauth');
+          setDriveFiles([]);
+          pushToast({
+            type: 'info',
+            title: 'Mode otomatis Drive dinonaktifkan',
+            detail: 'Aplikasi kembali memakai Sign in with Google di browser.',
+          });
+        }
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan ID folder Google Drive.';
+        setDriveError(msg);
+        pushToast({
+          type: 'error',
+          title: 'Gagal memverifikasi folder Drive',
+          detail: msg,
+        });
+        return false;
+      } finally {
+        setIsSavingFolderConfig(false);
+      }
+    },
+    [appUser?.username, isAdmin, pushToast, refreshServerFiles]
+  );
+
+  // Login Google Drive (mode OAuth pribadi)
   const handleDriveSignIn = useCallback(async (): Promise<void> => {
     setIsSigningIn(true);
     setAuthNotice(null);
@@ -309,20 +561,24 @@ export function useDriveChatSync({
       if (!result) return;
       setDriveUser(result.user);
       setNeedsAuth(false);
-      const list = await refreshDriveFiles(result.accessToken);
+      setDriveMode('oauth');
+      const list = await refreshOAuthFiles(result.accessToken);
       const matched = list.find(
-        (f) => f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase()
+        (f) =>
+          f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase() &&
+          isDriveFileMatchingUser(f, sessionOwner)
       );
       if (matched && messagesRef.current.length === 0) {
         await loadFromDriveFile(matched.fileId, {
           silent: false,
           explicitToken: result.accessToken,
+          forceServer: false,
         });
       } else {
         pushToast({
           type: 'success',
           title: 'Google Drive terhubung',
-          detail: `${list.length} file riwayat JSON ditemukan di Drive.`,
+          detail: `${list.length} file riwayat JSON cocok dengan akun @${appUser?.username || 'user'}.`,
         });
       }
     } catch (err) {
@@ -335,9 +591,17 @@ export function useDriveChatSync({
     } finally {
       setIsSigningIn(false);
     }
-  }, [activeRepoKey, loadFromDriveFile, pushToast, refreshDriveFiles]);
+  }, [activeRepoKey, appUser?.username, loadFromDriveFile, pushToast, refreshOAuthFiles, sessionOwner]);
 
   const handleDriveLogout = useCallback(async (): Promise<void> => {
+    if (serverModeActive) {
+      pushToast({
+        type: 'info',
+        title: 'Drive dikelola otomatis oleh sesi login akun',
+        detail: 'Keluar dari akun aplikasi untuk memutus akses riwayat chat Anda.',
+      });
+      return;
+    }
     await googleDriveLogout();
     setDriveUser(null);
     setNeedsAuth(true);
@@ -346,11 +610,11 @@ export function useDriveChatSync({
     setAutoSaveDrive(false);
     writeDriveAutoSavePref(false);
     pushToast({ type: 'info', title: 'Sesi Google Drive diputuskan' });
-  }, [pushToast]);
+  }, [pushToast, serverModeActive]);
 
-  // Simpan cadangan lokal per repo setiap kali percakapan berubah (tanpa menyentuh Drive kecuali diizinkan)
+  // Simpan cadangan lokal per user + per repo setiap kali percakapan berubah
   useEffect(() => {
-    if (!appAuthenticated || isStreaming || messages.length === 0) return;
+    if (!appAuthenticated || !appUser || isStreaming || messages.length === 0) return;
     const timer = window.setTimeout(() => {
       const record = buildDriveChatRecord({
         repoFullName: activeRepoKey,
@@ -358,31 +622,30 @@ export function useDriveChatSync({
         projectMemory: config.projectMemory,
         attachedPaths,
         messages,
+        owner: sessionOwner,
       });
-      writeLocalRepoChatCache(record);
+      writeLocalRepoChatCache(record, appUser.username);
     }, 600);
     return () => window.clearTimeout(timer);
   }, [
     appAuthenticated,
+    appUser,
     isStreaming,
     messages,
     activeRepoKey,
     activeBranch,
     config.projectMemory,
     attachedPaths,
+    sessionOwner,
   ]);
 
   // Pulihkan riwayat otomatis saat reload atau saat Pull/ganti repo GitHub
   useEffect(() => {
-    if (!appAuthenticated) return;
+    if (!appAuthenticated || !appUser) return;
     const prevKey = prevRepoKeyRef.current;
     prevRepoKeyRef.current = activeRepoKey;
 
     if (prevKey === activeRepoKey) return;
-    if (skipNextLocalRestoreRef.current) {
-      skipNextLocalRestoreRef.current = false;
-      return;
-    }
 
     const switchingToRealRepo = prevKey === 'local/workspace' && activeRepoKey !== 'local/workspace';
     if (messagesRef.current.length > 0 && !switchingToRealRepo) {
@@ -391,29 +654,32 @@ export function useDriveChatSync({
 
     let cancelled = false;
     const restore = async (): Promise<void> => {
-      const token = getDriveAccessToken();
-      if (token && !needsAuth) {
-        const matched =
-          driveFiles.find(
-            (f) => f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase()
-          ) || null;
-        if (matched && !cancelled) {
-          const ok = await loadFromDriveFile(matched.fileId, {
-            silent: activeRepoKey === 'local/workspace',
-            explicitToken: token,
-          });
-          if (ok) return;
-        }
+      const targetKey = `${appUser.id}::${activeRepoKey}`;
+      const matched =
+        driveFiles.find(
+          (f) =>
+            f.repoFullName.toLowerCase() === activeRepoKey.toLowerCase() &&
+            isDriveFileMatchingUser(f, sessionOwner)
+        ) || null;
+
+      if (driveConnected && matched && !cancelled && autoLoadedKeyRef.current !== targetKey) {
+        autoLoadedKeyRef.current = targetKey;
+        const ok = await loadFromDriveFile(matched.fileId, {
+          silent: activeRepoKey === 'local/workspace',
+          explicitToken: serverModeActive ? undefined : getDriveAccessToken() || undefined,
+          forceServer: serverModeActive,
+        });
+        if (ok) return;
       }
 
-      const localCached = readLocalRepoChatCache(activeRepoKey);
+      const localCached = readLocalRepoChatCache(activeRepoKey, appUser.username);
       if (!cancelled && localCached && localCached.messages.length > 0) {
         replaceMessages(localCached.messages);
         if (activeRepoKey !== 'local/workspace') {
           pushToast({
             type: 'info',
             title: `Riwayat chat ${activeRepoKey} dipulihkan`,
-            detail: `${localCached.messages.length} pesan dari cache lokal browser.`,
+            detail: `${localCached.messages.length} pesan dari cache lokal akun @${appUser.username}.`,
           });
         }
       }
@@ -425,15 +691,18 @@ export function useDriveChatSync({
     };
   }, [
     appAuthenticated,
+    appUser,
     activeRepoKey,
-    needsAuth,
+    driveConnected,
     driveFiles,
     loadFromDriveFile,
-    replaceMessages,
     pushToast,
+    replaceMessages,
+    serverModeActive,
+    sessionOwner,
   ]);
 
-  // Auto-save ke Google Drive setelah balasan AI selesai jika pengguna sudah mengaktifkan izin Auto-Save
+  // Auto-save ke Google Drive setelah balasan AI selesai jika diaktifkan
   useEffect(() => {
     const wasStreaming = prevStreamingRef.current;
     prevStreamingRef.current = isStreaming;
@@ -442,15 +711,15 @@ export function useDriveChatSync({
       wasStreaming &&
       !isStreaming &&
       autoSaveDrive &&
-      !needsAuth &&
+      driveConnected &&
       messages.length > 0
     ) {
       void executeSaveToDrive({ silent: true });
     }
-  }, [isStreaming, autoSaveDrive, needsAuth, messages.length, executeSaveToDrive]);
+  }, [isStreaming, autoSaveDrive, driveConnected, messages.length, executeSaveToDrive]);
 
   const requestSaveToDrive = useCallback((): void => {
-    if (needsAuth || !getDriveAccessToken()) {
+    if (!driveConnected) {
       void handleDriveSignIn();
       return;
     }
@@ -475,9 +744,9 @@ export function useDriveChatSync({
   }, [
     activeDriveFile,
     activeRepoKey,
+    driveConnected,
     executeSaveToDrive,
     handleDriveSignIn,
-    needsAuth,
     pushToast,
   ]);
 
@@ -488,11 +757,11 @@ export function useDriveChatSync({
       pushToast({ type: 'info', title: 'Auto-Save Google Drive dimatikan' });
       return;
     }
-    if (needsAuth || !getDriveAccessToken()) {
+    if (!driveConnected) {
       pushToast({
         type: 'info',
         title: 'Hubungkan Google Drive terlebih dahulu',
-        detail: 'Klik Sign in with Google sebelum mengaktifkan simpan otomatis.',
+        detail: 'Atur folder otomatis (Admin) atau klik Sign in with Google.',
       });
       return;
     }
@@ -501,7 +770,7 @@ export function useDriveChatSync({
       repoFullName: activeRepoKey,
       fileName: activeFileName,
     });
-  }, [activeFileName, activeRepoKey, autoSaveDrive, needsAuth, pushToast]);
+  }, [activeFileName, activeRepoKey, autoSaveDrive, driveConnected, pushToast]);
 
   const requestDeleteDriveFile = useCallback((file: DriveChatFileEntry): void => {
     setConfirmAction({ kind: 'delete-file', file });
@@ -535,14 +804,18 @@ export function useDriveChatSync({
     }
 
     if (action.kind === 'delete-file') {
-      const token = getDriveAccessToken();
-      if (!token) {
-        handleExpiredToken();
-        return;
-      }
       setIsSyncingDrive(true);
       try {
-        await deleteDriveChatFile(token, action.file.fileId);
+        if (serverModeActive || action.file.source === 'server-sa') {
+          await deleteServerDriveFile(action.file.fileId);
+        } else {
+          const token = getDriveAccessToken();
+          if (!token) {
+            handleExpiredToken();
+            return;
+          }
+          await deleteDriveChatFile(token, action.file.fileId);
+        }
         setDriveFiles((prev) => prev.filter((f) => f.fileId !== action.file.fileId));
         pushToast({
           type: 'info',
@@ -562,12 +835,20 @@ export function useDriveChatSync({
         setIsSyncingDrive(false);
       }
     }
-  }, [confirmAction, executeSaveToDrive, handleExpiredToken, pushToast]);
+  }, [confirmAction, executeSaveToDrive, handleExpiredToken, pushToast, serverModeActive]);
 
   return {
-    isCheckingAuth,
-    needsAuth,
-    driveConnected: !needsAuth && Boolean(driveUser),
+    driveMode,
+    serverDriveStatus,
+    isCheckingServerStatus,
+    isSavingFolderConfig,
+    isAdmin,
+    sessionOwner,
+    showAllUsersForAdmin,
+    setShowAllUsersForAdmin,
+    isCheckingAuth: isCheckingAuth || isCheckingServerStatus,
+    needsAuth: !serverModeActive && needsAuth,
+    driveConnected,
     driveUser,
     isSigningIn,
     authNotice,
@@ -585,6 +866,7 @@ export function useDriveChatSync({
     handleConfirmAction,
     handleDriveSignIn,
     handleDriveLogout,
+    handleSaveServerFolderId,
     refreshDriveFiles,
     loadFromDriveFile,
     requestSaveToDrive,

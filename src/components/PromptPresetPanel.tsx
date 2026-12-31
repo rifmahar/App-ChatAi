@@ -7,21 +7,30 @@
  * pengguna bisa menyunting placeholder [ ... ] sebelum mengirim).
  */
 import { useMemo, useState } from 'react';
-import { Wand2, X } from 'lucide-react';
+import { FileText, Wand2, X } from 'lucide-react';
 import {
+  isPrdPreset,
   PROMPT_PRESETS,
   PROMPT_PRESET_CATEGORIES,
 } from '../data/promptPresets';
-import type { PromptPresetCategory } from '../data/promptPresets';
+import type { PromptPreset, PromptPresetCategory } from '../data/promptPresets';
 
 interface PromptPresetPanelProps {
   open: boolean;
   onClose: () => void;
-  /** Dipanggil dengan isi prompt preset; biasanya mengisi input chat */
-  onSelectPreset: (prompt: string) => void;
+  /** Dipanggil dengan objek preset lengkap agar pemanggil dapat membuka modal PRD bila relevan */
+  onSelectPreset: (preset: PromptPreset) => void;
+  usePrdOnPreset: boolean;
+  onToggleUsePrd: (val: boolean) => void;
 }
 
-export function PromptPresetPanel({ open, onClose, onSelectPreset }: PromptPresetPanelProps) {
+export function PromptPresetPanel({
+  open,
+  onClose,
+  onSelectPreset,
+  usePrdOnPreset,
+  onToggleUsePrd,
+}: PromptPresetPanelProps) {
   // Hooks harus dipanggil sebelum early-return `if (!open)`
   const [activeCategory, setActiveCategory] = useState<'semua' | PromptPresetCategory>('semua');
 
@@ -60,7 +69,7 @@ export function PromptPresetPanel({ open, onClose, onSelectPreset }: PromptPrese
                 Preset Prompt
               </h3>
               <p className="truncate text-[11.5px] text-slate-500 dark:text-slate-400">
-                Template terstruktur — pilih, isi bagian [ ... ], kirim
+                Template terstruktur — preset Build bisa membuka panduan PRD.md
               </p>
             </div>
           </div>
@@ -110,32 +119,54 @@ export function PromptPresetPanel({ open, onClose, onSelectPreset }: PromptPrese
 
         {/* Daftar preset: 1 kolom di mobile, 2 kolom di desktop */}
         <div className="grid flex-1 gap-2 overflow-y-auto p-3 sm:grid-cols-2">
-          {visiblePresets.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => {
-                onSelectPreset(preset.prompt);
-                onClose();
-              }}
-              className="group flex flex-col gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-left transition-colors hover:border-indigo-300 hover:bg-indigo-50/70 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-indigo-800 dark:hover:bg-indigo-950/40"
-            >
-              <span className="flex items-center gap-2">
-                <preset.icon className="h-4 w-4 shrink-0 text-indigo-500 dark:text-indigo-400" />
-                <span className="text-[12.5px] font-semibold text-slate-900 dark:text-white">
-                  {preset.label}
+          {visiblePresets.map((preset) => {
+            const supportsPrd = isPrdPreset(preset);
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => {
+                  onSelectPreset(preset);
+                  onClose();
+                }}
+                className="group flex flex-col gap-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-left transition-colors hover:border-indigo-300 hover:bg-indigo-50/70 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-indigo-800 dark:hover:bg-indigo-950/40"
+              >
+                <span className="flex w-full items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <preset.icon className="h-4 w-4 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    <span className="truncate text-[12.5px] font-semibold text-slate-900 dark:text-white">
+                      {preset.label}
+                    </span>
+                  </span>
+                  {supportsPrd && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      <FileText className="h-2.5 w-2.5" />
+                      PRD
+                    </span>
+                  )}
                 </span>
-              </span>
-              <span className="text-[11.5px] leading-snug text-slate-500 dark:text-slate-400">
-                {preset.description}
-              </span>
-            </button>
-          ))}
+                <span className="text-[11.5px] leading-snug text-slate-500 dark:text-slate-400">
+                  {preset.description}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
-        {/* Keterangan singkat */}
-        <div className="shrink-0 border-t border-slate-200 px-4 py-2 text-[11px] text-slate-400 dark:border-slate-800 dark:text-slate-500">
-          Prompt masuk ke kotak ketik — isi bagian [ ... ] bila ada, sunting, lalu kirim.
+        {/* Toggle PRD & keterangan */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-4 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={usePrdOnPreset}
+              onChange={(e) => onToggleUsePrd(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+            />
+            <span>Gunakan modal PRD saat memilih preset Build</span>
+          </label>
+          <span className="text-slate-400 dark:text-slate-500">
+            Sunting bagian [ ... ] sebelum kirim
+          </span>
         </div>
       </div>
     </>

@@ -9,6 +9,7 @@ import {
   Cloud,
   Code2,
   FileDiff,
+  FileText,
   FolderTree,
   KeyRound,
   Paperclip,
@@ -22,7 +23,9 @@ import {
   X,
 } from 'lucide-react';
 import { PromptPresetPanel } from './PromptPresetPanel';
-import { PROMPT_PRESETS } from '../data/promptPresets';
+import { PrdBuilderModal, type SavePrdPayload } from './modals/PrdBuilderModal';
+import { isPrdPreset, PROMPT_PRESETS } from '../data/promptPresets';
+import type { PromptPreset } from '../data/promptPresets';
 import type {
   ChatMessage,
   ContextUsageInfo,
@@ -30,6 +33,7 @@ import type {
   OpenRouterModel,
   ProposedFileEdit,
   SettingsTab,
+  WorkspaceFile,
 } from '../types';
 import { CURATED_OPENROUTER_MODELS } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
@@ -44,6 +48,7 @@ interface ChatPanelProps {
   onSendMessage: (overrideText?: string) => void;
   onRetryMessage: (messageId: string) => void;
   onContinueMessage: (messageId: string) => void;
+  onDismissTruncated: (messageId: string) => void;
   onStopStreaming: () => void;
   onClearChat: () => void;
   isStreaming: boolean;
@@ -52,6 +57,7 @@ interface ChatPanelProps {
   models: OpenRouterModel[];
   contextUsage: ContextUsageInfo;
   totalWorkspaceFiles: number;
+  workspaceFiles: WorkspaceFile[];
   attachedPaths: string[];
   onToggleAttach: (path: string) => void;
   onClearAttachedFiles: () => void;
@@ -63,11 +69,14 @@ interface ChatPanelProps {
   onApplyProposedEdit: (messageId: string, edit: ProposedFileEdit) => void;
   onApplyAllEdits: (messageId: string, edits: ProposedFileEdit[]) => void;
   driveConnected: boolean;
+  driveMode?: 'server-sa' | 'oauth';
+  driveOwnerLabel?: string;
   isSigningInDrive: boolean;
   driveSavedRepoCount: number;
   activeDriveRepoFile: { repoFullName: string; messageCount?: number } | null;
   onSignInDrive: () => void;
   onRestoreActiveDriveChat: () => void;
+  onSavePrdDocument: (opts: SavePrdPayload) => void;
 }
 
 const QUICK_MODELS = [
@@ -83,6 +92,9 @@ export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [presetPanelOpen, setPresetPanelOpen] = useState(false);
+  const [usePrdOnPreset, setUsePrdOnPreset] = useState(true);
+  const [prdModalOpen, setPrdModalOpen] = useState(false);
+  const [prdPreset, setPrdPreset] = useState<PromptPreset | null>(null);
   const [expandedPayloadId, setExpandedPayloadId] = useState<string | null>(null);
   const [expandedReasoningId, setExpandedReasoningId] = useState<string | null>(null);
   const [expandedUserFilesId, setExpandedUserFilesId] = useState<string | null>(null);
@@ -95,6 +107,22 @@ export function ChatPanel(props: ChatPanelProps) {
     () => PROMPT_PRESETS.filter((p) => FEATURED_PRESET_IDS.includes(p.id)),
     []
   );
+
+  const handleSelectPreset = (preset: PromptPreset): void => {
+    if (usePrdOnPreset && isPrdPreset(preset)) {
+      setPrdPreset(preset);
+      setPrdModalOpen(true);
+      return;
+    }
+    props.onInputChange(preset.prompt);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleOpenManualPrd = (): void => {
+    setPresetPanelOpen(false);
+    setPrdPreset(null);
+    setPrdModalOpen(true);
+  };
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -283,30 +311,40 @@ export function ChatPanel(props: ChatPanelProps) {
               <div className="grid gap-3 sm:grid-cols-3">
                 {featuredPresets.map((item) => {
                   const Icon = item.icon;
-                  const isApk = item.category === 'apk';
+                  const supportsPrd = isPrdPreset(item);
+                  const categoryBadge =
+                    item.category === 'apk'
+                      ? 'Build APK'
+                      : item.category === 'web'
+                        ? 'Build Web'
+                        : 'Kualitas';
                   return (
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => {
-                        props.onInputChange(item.prompt);
-                        textareaRef.current?.focus();
-                      }}
+                      onClick={() => handleSelectPreset(item)}
                       className="group flex flex-col items-start rounded-xl border border-slate-200 bg-white p-3.5 text-left transition-all hover:border-indigo-400 hover:bg-indigo-50/50 hover:shadow-xs dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/40"
                     >
-                      <div className="mb-2 flex w-full items-center justify-between">
+                      <div className="mb-2 flex w-full items-center justify-between gap-2">
                         <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
                           <Icon className="h-4 w-4" />
                         </div>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
-                            isApk
-                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                              : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                          }`}
-                        >
-                          {isApk ? 'Build APK' : 'Kualitas'}
-                        </span>
+                        <div className="flex items-center gap-1">
+                          {supportsPrd && (
+                            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              PRD
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
+                              supportsPrd
+                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                            }`}
+                          >
+                            {categoryBadge}
+                          </span>
+                        </div>
                       </div>
                       <span className="text-[13px] font-semibold text-slate-900 group-hover:text-indigo-600 dark:text-white dark:group-hover:text-indigo-400">
                         {item.label}
@@ -325,11 +363,13 @@ export function ChatPanel(props: ChatPanelProps) {
                 <Cloud className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
                 {props.driveConnected ? (
                   <span>
-                    Google Drive terhubung ({props.driveSavedRepoCount} file JSON riwayat chat tersimpan).
+                    {props.driveMode === 'server-sa'
+                      ? `Google Drive otomatis aktif${props.driveOwnerLabel ? ` (${props.driveOwnerLabel})` : ''} · ${props.driveSavedRepoCount} file JSON siap dipulihkan.`
+                      : `Google Drive terhubung (${props.driveSavedRepoCount} file JSON riwayat chat tersimpan).`}
                   </span>
                 ) : (
                   <span>
-                    Simpan &amp; pulihkan riwayat chat JSON per repo GitHub di Google Drive.
+                    Simpan &amp; pulihkan riwayat chat JSON per user &amp; repo di Google Drive.
                   </span>
                 )}
               </div>
@@ -559,6 +599,14 @@ export function ChatPanel(props: ChatPanelProps) {
                                     <span>Muat Ulang Perintah</span>
                                   </button>
                                 )}
+                                <button
+                                  type="button"
+                                  onClick={() => props.onDismissTruncated(msg.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-amber-800 transition-colors hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-900"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                  <span>Sudah Lengkap</span>
+                                </button>
                               </div>
                             </div>
                           )}
@@ -787,6 +835,15 @@ export function ChatPanel(props: ChatPanelProps) {
                   <Wand2 className="h-3.5 w-3.5" />
                   <span>Preset</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleOpenManualPrd}
+                  title="Susun atau perbarui docs/PRD.md dari prompt Anda sebagai panduan build AI"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-indigo-700 transition-colors hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>PRD</span>
+                </button>
                 {sandboxEnabled && props.totalWorkspaceFiles > 0 && (
                   <button
                     type="button"
@@ -873,14 +930,27 @@ export function ChatPanel(props: ChatPanelProps) {
             <PromptPresetPanel
               open={presetPanelOpen}
               onClose={() => setPresetPanelOpen(false)}
-              onSelectPreset={(prompt) => {
-                props.onInputChange(prompt);
-                requestAnimationFrame(() => textareaRef.current?.focus());
-              }}
+              onSelectPreset={handleSelectPreset}
+              usePrdOnPreset={usePrdOnPreset}
+              onToggleUsePrd={setUsePrdOnPreset}
             />
           </div>
         </div>
       </div>
+
+      <PrdBuilderModal
+        open={prdModalOpen}
+        onClose={() => setPrdModalOpen(false)}
+        config={props.config}
+        workspaceFiles={props.workspaceFiles}
+        preset={prdPreset}
+        initialPrompt={prdPreset ? prdPreset.prompt : props.inputValue}
+        onSkipToPrompt={(prompt) => {
+          props.onInputChange(prompt);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
+        onSavePrd={props.onSavePrdDocument}
+      />
     </main>
   );
 }

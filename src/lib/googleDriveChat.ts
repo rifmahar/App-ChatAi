@@ -10,8 +10,19 @@ import type {
 } from '../types';
 
 export const DRIVE_CHAT_FOLDER_NAME = 'KodeSync Studio - Chat History';
-const LOCAL_CHAT_CACHE_PREFIX = 'kodesync-chat-cache-v1::';
+const LOCAL_CHAT_CACHE_PREFIX = 'kodesync-chat-cache-v2::';
 const DRIVE_AUTOSAVE_PREF_KEY = 'kodesync-drive-autosave';
+
+export interface ChatSessionOwner {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+}
+
+export function sanitizeOwnerSlug(username?: string | null): string {
+  const clean = (username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+  return clean.slice(0, 32) || '';
+}
 
 export class DriveAuthExpiredError extends Error {
   constructor(message = 'Sesi Google Drive kedaluwarsa. Silakan hubungkan kembali.') {
@@ -29,8 +40,15 @@ export function normalizeRepoKey(repoFullName?: string | null): string {
   return `${safeOwner}/${safeRepo}`;
 }
 
-export function repoKeyToDriveFilename(repoFullName: string): string {
+export function repoKeyToDriveFilename(
+  repoFullName: string,
+  ownerUsername?: string | null
+): string {
   const normalized = normalizeRepoKey(repoFullName);
+  const slug = sanitizeOwnerSlug(ownerUsername);
+  if (slug) {
+    return `${slug}__${normalized.replace('/', '__')}.json`;
+  }
   return `${normalized.replace('/', '__')}.json`;
 }
 
@@ -39,14 +57,34 @@ export function inferRepoFromDriveFilename(
   appProperties?: Record<string, string>
 ): string {
   if (appProperties?.kodesyncRepo) {
-    return appProperties.kodesyncRepo;
+    return normalizeRepoKey(appProperties.kodesyncRepo);
   }
   const clean = name.replace(/\.json$/i, '');
-  const sepIdx = clean.indexOf('__');
-  if (sepIdx > 0) {
-    return `${clean.slice(0, sepIdx)}/${clean.slice(sepIdx + 2)}`;
+  const parts = clean.split('__');
+  if (parts.length >= 3) {
+    return normalizeRepoKey(`${parts[1]}/${parts.slice(2).join('__')}`);
+  }
+  if (parts.length === 2) {
+    return normalizeRepoKey(`${parts[0]}/${parts[1]}`);
   }
   return clean || 'local/workspace';
+}
+
+export function isDriveFileMatchingUser(
+  file: Pick<DriveChatFileEntry, 'name' | 'ownerUserId' | 'ownerUsername'>,
+  owner?: ChatSessionOwner | null
+): boolean {
+  if (!owner) return true;
+  if (file.ownerUserId && file.ownerUserId === owner.id) return true;
+  if (file.ownerUsername && file.ownerUsername.toLowerCase() === owner.username.toLowerCase()) {
+    return true;
+  }
+  const slug = sanitizeOwnerSlug(owner.username);
+  if (!file.ownerUserId && !file.ownerUsername && slug) {
+    return file.name.toLowerCase().startsWith(`${slug}__`);
+  }
+  // File legacy tanpa penanda user hanya cocok jika tidak ada user lain yang ditandai
+  return !file.ownerUserId && !file.ownerUsername;
 }
 
 function escapeDriveQueryLiteral(value: string): string {
@@ -67,6 +105,7 @@ export function buildDriveChatRecord(params: {
   attachedPaths?: string[];
   messages: ChatMessage[];
   updatedAt?: number;
+  owner?: ChatSessionOwner | null;
 }): DriveChatHistoryRecord {
   const sanitized = sanitizeMessagesForStorage(params.messages);
   return {
@@ -78,6 +117,13 @@ export function buildDriveChatRecord(params: {
     projectMemory: params.projectMemory || '',
     attachedPaths: Array.isArray(params.attachedPaths) ? params.attachedPaths : [],
     messageCount: sanitized.length,
+    ...(params.owner
+      ? {
+          ownerUserId: params.owner.id,
+          ownerUsername: params.owner.username,
+          ownerRole: params.owner.role,
+        }
+      : {}),
     messages: sanitized,
   };
 }
@@ -159,6 +205,9 @@ function mapRawDriveFile(file: RawDriveFile): DriveChatFileEntry {
   const parsedCount = file.appProperties?.messageCount
     ? Number(file.appProperties.messageCount)
     : undefined;
+  const rawRole = file.appProperties?.kodesyncRole;
+  const ownerRole: 'admin' | 'user' | undefined =
+    rawRole === 'admin' || rawRole === 'user' ? rawRole : undefined;
   return {
     fileId: file.id,
     name: file.name,
@@ -166,6 +215,10 @@ function mapRawDriveFile(file: RawDriveFile): DriveChatFileEntry {
     modifiedTime: file.modifiedTime || '',
     sizeBytes: Number(file.size || 0) || 0,
     messageCount: Number.isFinite(parsedCount) ? parsedCount : undefined,
+    ownerUserId: file.appProperties?.kodesyncUserId || undefined,
+    ownerUsername: file.appProperties?.kodesyncUsername || undefined,
+    ownerRole,
+    source: 'oauth',
   };
 }
 
@@ -214,15 +267,20 @@ export async function upsertDriveChatHistory(
   existingFileId?: string
 ): Promise<DriveChatFileEntry> {
   const folderId = existingFileId ? null : await ensureChatHistoryFolder(accessToken);
-  const fileName = repoKeyToDriveFilename(record.repoFullName);
+  const fileName = repoKeyToDriveFilename(record.repoFullName, record.ownerUsername);
+  const appProperties: Record<string, string> = {
+    kodesyncType: 'chat-history',
+    kodesyncRepo: record.repoFullName,
+    messageCount: String(record.messages.length),
+  };
+  if (record.ownerUserId) appProperties.kodesyncUserId = record.ownerUserId;
+  if (record.ownerUsername) appProperties.kodesyncUsername = record.ownerUsername;
+  if (record.ownerRole) appProperties.kodesyncRole = record.ownerRole;
+
   const metadata: Record<string, unknown> = {
     name: fileName,
     mimeType: 'application/json',
-    appProperties: {
-      kodesyncType: 'chat-history',
-      kodesyncRepo: record.repoFullName,
-      messageCount: String(record.messages.length),
-    },
+    appProperties,
   };
   if (folderId) {
     metadata.parents = [folderId];
@@ -269,9 +327,17 @@ export async function deleteDriveChatFile(
   await driveFetchJson<void>(url, accessToken, { method: 'DELETE' });
 }
 
-export function readLocalRepoChatCache(repoFullName: string): DriveChatHistoryRecord | null {
+function buildLocalCacheKey(repoFullName: string, ownerUsername?: string | null): string {
+  const userSlug = sanitizeOwnerSlug(ownerUsername) || 'anon';
+  return `${LOCAL_CHAT_CACHE_PREFIX}${userSlug}::${normalizeRepoKey(repoFullName)}`;
+}
+
+export function readLocalRepoChatCache(
+  repoFullName: string,
+  ownerUsername?: string | null
+): DriveChatHistoryRecord | null {
   try {
-    const key = `${LOCAL_CHAT_CACHE_PREFIX}${normalizeRepoKey(repoFullName)}`;
+    const key = buildLocalCacheKey(repoFullName, ownerUsername);
     const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<DriveChatHistoryRecord>;
@@ -285,6 +351,10 @@ export function readLocalRepoChatCache(repoFullName: string): DriveChatHistoryRe
       projectMemory: typeof parsed.projectMemory === 'string' ? parsed.projectMemory : '',
       attachedPaths: Array.isArray(parsed.attachedPaths) ? parsed.attachedPaths : [],
       messageCount: parsed.messages.length,
+      ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : undefined,
+      ownerUsername: typeof parsed.ownerUsername === 'string' ? parsed.ownerUsername : undefined,
+      ownerRole:
+        parsed.ownerRole === 'admin' || parsed.ownerRole === 'user' ? parsed.ownerRole : undefined,
       messages: parsed.messages,
     };
   } catch {
@@ -292,9 +362,12 @@ export function readLocalRepoChatCache(repoFullName: string): DriveChatHistoryRe
   }
 }
 
-export function writeLocalRepoChatCache(record: DriveChatHistoryRecord): void {
+export function writeLocalRepoChatCache(
+  record: DriveChatHistoryRecord,
+  ownerUsername?: string | null
+): void {
   try {
-    const key = `${LOCAL_CHAT_CACHE_PREFIX}${normalizeRepoKey(record.repoFullName)}`;
+    const key = buildLocalCacheKey(record.repoFullName, ownerUsername || record.ownerUsername);
     if (record.messages.length === 0) {
       window.localStorage.removeItem(key);
       return;

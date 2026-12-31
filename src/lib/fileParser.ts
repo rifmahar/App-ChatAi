@@ -250,7 +250,12 @@ export function applyPatchBlocksToContent(
 }
 
 /**
- * Mendeteksi apakah output AI terpotong di tengah jalan (karena batas max_tokens atau tag belum ditutup).
+ * Mendeteksi apakah output AI terpotong di tengah jalan (karena batas max_tokens atau tag/blok
+ * tingkat-atas yang benar-benar belum ditutup).
+ *
+ * Menggunakan pemindaian per baris (line-anchored) supaya literal seperti `<search>`, `<replace>`,
+ * `<file path="...">`, `<patch path="...">`, atau contoh ``` di dalam kode sumber (mis. fileParser.ts
+ * atau README.md) maupun di dalam backtick inline tidak pernah memicu false positive "masih terpotong".
  */
 export function detectTruncatedOutput(content: string, finishReason?: string): boolean {
   if (finishReason === 'length' || finishReason === 'max_tokens') {
@@ -258,28 +263,70 @@ export function detectTruncatedOutput(content: string, finishReason?: string): b
   }
   if (!content.trim()) return false;
 
-  const checkUnclosedPair = (openRe: RegExp, closeRe: RegExp): boolean => {
-    const opens = (content.match(openRe) || []).length;
-    const closes = (content.match(closeRe) || []).length;
-    return opens > closes;
-  };
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const openFileRe = /^\s*<file\s+path=["'][^"']+["'][^>]*>\s*$/i;
+  const closeFileRe = /^\s*<\/file>\s*$/i;
+  const openPatchRe = /^\s*<patch\s+path=["'][^"']+["'][^>]*>\s*$/i;
+  const closePatchRe = /^\s*<\/patch>\s*$/i;
+  const openSearchRe = /^\s*<search>\s*$/i;
+  const closeSearchRe = /^\s*<\/search>\s*$/i;
+  const openReplaceRe = /^\s*<replace>\s*$/i;
+  const closeReplaceRe = /^\s*<\/replace>\s*$/i;
+  const fenceRe = /^\s*```/;
 
-  if (checkUnclosedPair(/<file\s+path=["'][^"']+["'][^>]*>/gi, /<\/file>/gi)) return true;
-  if (checkUnclosedPair(/<patch\s+path=["'][^"']+["'][^>]*>/gi, /<\/patch>/gi)) return true;
-  if (checkUnclosedPair(/<search>/gi, /<\/search>/gi)) return true;
-  if (checkUnclosedPair(/<replace>/gi, /<\/replace>/gi)) return true;
+  let inFile = false;
+  let inPatch = false;
+  let inSearch = false;
+  let inReplace = false;
+  let inCodeFence = false;
+  // Di dalam <file> (mis. README.md), ``` boleh saja muncul sebagai teks file;
+  // kita hanya melacak code fence markdown di luar blok <file>/<patch>.
+  for (const line of lines) {
+    if (inFile) {
+      if (closeFileRe.test(line)) {
+        inFile = false;
+      }
+      continue;
+    }
 
-  // Cek code fence markdown yang terbuka tanpa penutup HANYA di luar blok <file>/<patch> yang sudah selesai
-  // (supaya contoh ``` di dalam README.md atau string kode tidak memicu false positive "terpotong").
-  const withoutCompletedTags = content
-    .replace(/<file\s+path=["'][^"']+["'][^>]*>[\s\S]*?<\/file>/gi, '')
-    .replace(/<patch\s+path=["'][^"']+["'][^>]*>[\s\S]*?<\/patch>/gi, '');
-  const fenceLines = withoutCompletedTags.match(/^```/gm);
-  if (fenceLines && fenceLines.length % 2 === 1) {
-    return true;
+    if (inPatch) {
+      if (closePatchRe.test(line)) {
+        inPatch = false;
+        inSearch = false;
+        inReplace = false;
+      } else if (openSearchRe.test(line)) {
+        inSearch = true;
+      } else if (closeSearchRe.test(line)) {
+        inSearch = false;
+      } else if (openReplaceRe.test(line)) {
+        inReplace = true;
+      } else if (closeReplaceRe.test(line)) {
+        inReplace = false;
+      }
+      continue;
+    }
+
+    if (inCodeFence) {
+      if (fenceRe.test(line)) {
+        inCodeFence = false;
+      }
+      continue;
+    }
+
+    if (openFileRe.test(line)) {
+      inFile = true;
+      continue;
+    }
+    if (openPatchRe.test(line)) {
+      inPatch = true;
+      continue;
+    }
+    if (fenceRe.test(line)) {
+      inCodeFence = true;
+    }
   }
 
-  return false;
+  return inFile || inPatch || inSearch || inReplace || inCodeFence;
 }
 
 /**

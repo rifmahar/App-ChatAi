@@ -17,8 +17,10 @@ import {
   FileText,
   FlaskConical,
   Gauge,
+  Globe,
   Image,
   KeyRound,
+  LayoutDashboard,
   Link2,
   Package,
   Rocket,
@@ -30,7 +32,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
-export type PromptPresetCategory = 'apk' | 'kualitas';
+export type PromptPresetCategory = 'apk' | 'web' | 'kualitas';
 
 export interface PromptPreset {
   id: string;
@@ -40,6 +42,12 @@ export interface PromptPreset {
   icon: LucideIcon;
   /** Prompt lengkap yang dimasukkan ke input chat saat preset dipilih */
   prompt: string;
+  /** Jika true, memilih preset ini akan menawarkan modal pembuatan/pemrosesan PRD.md */
+  supportsPrd?: boolean;
+}
+
+export function isPrdPreset(preset: PromptPreset): boolean {
+  return Boolean(preset.supportsPrd || preset.category === 'apk' || preset.category === 'web');
 }
 
 export const PROMPT_PRESET_CATEGORIES: Array<{
@@ -48,6 +56,7 @@ export const PROMPT_PRESET_CATEGORIES: Array<{
   icon: LucideIcon;
 }> = [
   { id: 'apk', label: 'Build APK', icon: Rocket },
+  { id: 'web', label: 'Build Web', icon: Globe },
   { id: 'kualitas', label: 'Audit & Perbaikan', icon: SearchCheck },
 ];
 
@@ -395,5 +404,70 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 ## Aturan
 - Gunakan bahasa Indonesia yang baku dan format Markdown yang rapi.
 - Sesuaikan instruksi instalasi dan skrip persis dengan package.json yang ada.`,
+  },
+
+  // ============ KATEGORI: BUILD WEB ============
+  {
+    id: 'build-web-app',
+    category: 'web',
+    label: 'Bangun Aplikasi Web Baru',
+    description: 'Rancang fitur, halaman, routing, state, dan integrasi API dari ide awal.',
+    icon: Globe,
+    supportsPrd: true,
+    prompt: `Bangun aplikasi web berdasarkan kebutuhan berikut secara bertahap dan rapi.
+
+## Ide / Fitur Utama
+- Nama & tujuan aplikasi: [jelaskan secara singkat]
+- Pengguna utama: [siapa yang akan memakai aplikasi ini]
+- Fitur wajib MVP: [1. ... 2. ... 3. ...]
+
+## Konteks Teknis
+- Stack: Vite + React + TypeScript + Tailwind CSS (sesuaikan dengan proyek di sandbox)
+- Tampilan responsif (mobile & desktop), mode terang/gelap bila relevan.
+
+## Tugas
+1. Rancang struktur folder, komponen utama, dan alur navigasi.
+2. Implementasikan fitur MVP lengkap tanpa placeholder atau tombol kosong.
+3. Tangani state kosong, loading, dan error dengan pesan bahasa Indonesia yang jelas.
+4. Pastikan tidak ada secret/API key yang tersimpan di kode frontend.`,
+  },
+  {
+    id: 'web-dashboard-ui',
+    category: 'web',
+    label: 'Halaman Dashboard / Fitur Web',
+    description: 'Tambah halaman, tabel, filter, formulir, dan visualisasi data terstruktur.',
+    icon: LayoutDashboard,
+    supportsPrd: true,
+    prompt: `Tambahkan halaman dashboard / fitur web baru sesuai kebutuhan berikut.
+
+## Spesifikasi
+- Nama halaman/fitur: [mis. Laporan Penjualan / Manajemen Inventori]
+- Data yang ditampilkan: [kolom tabel, metrik ringkas, atau filter yang dibutuhkan]
+- Aksi pengguna: [tambah / edit / hapus / filter / ekspor]
+
+## Tugas
+1. Integrasikan menu dan routing sesuai pola proyek saat ini.
+2. Buat komponen UI bersih, konsisten dengan tema warna proyek, dan responsif.
+3. Validasi input formulir dan berikan umpan balik sukses/gagal.
+4. Jaga komponen tetap modular dan mudah dirawat.`,
+  },
+  {
+    id: 'web-deploy-prod',
+    category: 'web',
+    label: 'Build & Rilis Web Produksi',
+    description: 'Siapkan konfigurasi build produksi, env, keamanan header, dan cek pra-rilis.',
+    icon: Package,
+    supportsPrd: true,
+    prompt: `Siapkan aplikasi web ini agar siap di-build dan dirilis ke lingkungan produksi.
+
+## Konteks
+- Target hosting: [VPS / Docker / Cloud Run / Netlify / lainnya]
+- Kebutuhan khusus: [domain HTTPS, API backend Express, OAuth callback, dsb.]
+
+## Tugas
+1. Audit skrip build & start di package.json serta konfigurasi Vite/server.
+2. Periksa variabel lingkungan yang diperlukan dan pastikan .env.example lengkap tanpa secret asli.
+3. Verifikasi penanganan error produksi, CORS/cookie, dan aset statis.
+4. Buat checklist langkah build, uji lokal, dan deployment berurutan.`,
   },
 ];

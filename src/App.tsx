@@ -16,6 +16,12 @@ import {
   computeContextUsage,
   generateSessionMemorySummary,
 } from './lib/api';
+import {
+  buildCompactPrdMemorySummary,
+  buildPromptWithPrdReference,
+  PRD_PATH,
+} from './lib/prd';
+import type { SavePrdPayload } from './components/modals/PrdBuilderModal';
 import { CURATED_OPENROUTER_MODELS } from './data/starterWorkspace';
 import { useTheme } from './hooks/useTheme';
 import { useToasts } from './hooks/useToasts';
@@ -173,6 +179,79 @@ export default function App() {
     });
   }, [chat.messages, workspace.files, provState.setConfig, pushToast]);
 
+  const handleSavePrdDocument = useCallback(
+    (opts: SavePrdPayload) => {
+      const res = workspace.applyEditToWorkspace({
+        id: 'prd-upsert',
+        action: 'upsert',
+        path: PRD_PATH,
+        content: opts.markdown,
+      });
+
+      if (!res.ok) {
+        pushToast({
+          type: 'error',
+          title: `Gagal menyimpan ${PRD_PATH}`,
+          detail: res.error || 'Terjadi kendala saat memperbarui file PRD di workspace.',
+        });
+        return;
+      }
+
+      if (opts.pinToMemory) {
+        const prdSummary = buildCompactPrdMemorySummary(opts.title, opts.markdown);
+        provState.setConfig((prev) => {
+          const existing = (prev.projectMemory || '').trim();
+          const withoutOldPrd = existing
+            .replace(/\[PRD TUJUAN\][\s\S]*?(?=\n\n\[|$)/i, '')
+            .trim();
+          const merged = withoutOldPrd
+            ? `${prdSummary}\n\n${withoutOldPrd}`
+            : prdSummary;
+          return { ...prev, projectMemory: merged.slice(0, 4000) };
+        });
+      }
+
+      const finalPrompt = buildPromptWithPrdReference(opts.title, opts.buildPrompt);
+
+      if (opts.insertPromptOnly) {
+        chat.setChatInput(finalPrompt);
+        pushToast({
+          type: 'success',
+          title: `${PRD_PATH} disimpan`,
+          detail: 'Prompt build berbasis PRD sudah dimasukkan ke kotak chat.',
+        });
+        return;
+      }
+
+      if (opts.sendNow) {
+        pushToast({
+          type: 'success',
+          title: `${PRD_PATH} disimpan & build dimulai`,
+          detail: opts.pinToMemory
+            ? 'Ringkasan PRD juga dipin ke Memori Proyek.'
+            : undefined,
+        });
+        void chat.handleSendMessage(finalPrompt);
+        return;
+      }
+
+      pushToast({
+        type: 'success',
+        title: `${PRD_PATH} berhasil disimpan`,
+        detail: opts.pinToMemory
+          ? 'Ringkasan PRD juga dipin ke Memori Proyek.'
+          : 'AI akan otomatis membaca file ini sebagai acuan.',
+      });
+    },
+    [
+      workspace.applyEditToWorkspace,
+      provState.setConfig,
+      chat.setChatInput,
+      chat.handleSendMessage,
+      pushToast,
+    ]
+  );
+
   const github = useGitHubSync({
     appAuthenticated: auth.appAuthenticated,
     config: provState.config,
@@ -188,6 +267,7 @@ export default function App() {
 
   const driveChat = useDriveChatSync({
     appAuthenticated: auth.appAuthenticated,
+    appUser: auth.appUser,
     connectedRepo: github.connectedRepo,
     messages: chat.messages,
     isStreaming: chat.isStreaming,
@@ -300,6 +380,14 @@ export default function App() {
   // SettingsModal/section anak hanya karena referensi objek literal berubah.
   const driveHistory = useMemo(
     () => ({
+      driveMode: driveChat.driveMode,
+      serverDriveStatus: driveChat.serverDriveStatus,
+      isSavingFolderConfig: driveChat.isSavingFolderConfig,
+      isAdmin: driveChat.isAdmin,
+      sessionOwner: driveChat.sessionOwner,
+      showAllUsersForAdmin: driveChat.showAllUsersForAdmin,
+      onToggleShowAllUsers: driveChat.setShowAllUsersForAdmin,
+      onSaveServerFolderId: driveChat.handleSaveServerFolderId,
       isCheckingAuth: driveChat.isCheckingAuth,
       needsAuth: driveChat.needsAuth,
       driveConnected: driveChat.driveConnected,
@@ -325,6 +413,14 @@ export default function App() {
       onDeleteDriveFile: driveChat.requestDeleteDriveFile,
     }),
     [
+      driveChat.driveMode,
+      driveChat.serverDriveStatus,
+      driveChat.isSavingFolderConfig,
+      driveChat.isAdmin,
+      driveChat.sessionOwner,
+      driveChat.showAllUsersForAdmin,
+      driveChat.setShowAllUsersForAdmin,
+      driveChat.handleSaveServerFolderId,
       driveChat.isCheckingAuth,
       driveChat.needsAuth,
       driveChat.driveConnected,
@@ -492,6 +588,7 @@ export default function App() {
           onSendMessage={chat.handleSendMessage}
           onRetryMessage={chat.handleRetryMessage}
           onContinueMessage={chat.handleContinueMessage}
+          onDismissTruncated={chat.handleDismissTruncated}
           onStopStreaming={chat.handleStopStreaming}
           onClearChat={chat.clearMessages}
           isStreaming={chat.isStreaming}
@@ -500,6 +597,7 @@ export default function App() {
           models={provState.models}
           contextUsage={contextUsage}
           totalWorkspaceFiles={workspace.totalWorkspaceFiles}
+          workspaceFiles={workspace.files}
           attachedPaths={workspace.attachedPaths}
           onToggleAttach={workspace.handleToggleAttach}
           onClearAttachedFiles={workspace.handleClearAttachedFiles}
@@ -511,11 +609,14 @@ export default function App() {
           onApplyProposedEdit={chat.handleApplyProposedEdit}
           onApplyAllEdits={chat.handleApplyAllEdits}
           driveConnected={driveChat.driveConnected}
+          driveMode={driveChat.driveMode}
+          driveOwnerLabel={auth.appUser ? `@${auth.appUser.username} · ${auth.appUser.role}` : undefined}
           isSigningInDrive={driveChat.isSigningIn}
           driveSavedRepoCount={driveChat.driveFiles.length}
           activeDriveRepoFile={driveChat.activeDriveFile}
           onSignInDrive={handleSignInDrive}
           onRestoreActiveDriveChat={handleRestoreActiveDriveChat}
+          onSavePrdDocument={handleSavePrdDocument}
         />
 
         {editorOpen && (

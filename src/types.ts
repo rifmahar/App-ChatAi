@@ -208,6 +208,9 @@ export interface DriveChatHistoryRecord {
   projectMemory: string;
   attachedPaths: string[];
   messageCount: number;
+  ownerUserId?: string;
+  ownerUsername?: string;
+  ownerRole?: 'admin' | 'user';
   messages: ChatMessage[];
 }
 
@@ -218,4 +221,8 @@ export interface DriveChatFileEntry {
   modifiedTime: string;
   sizeBytes: number;
   messageCount?: number;
+  ownerUserId?: string;
+  ownerUsername?: string;
+  ownerRole?: 'admin' | 'user';
+  source?: 'server-sa' | 'oauth';
 }

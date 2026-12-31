@@ -7,6 +7,7 @@ import type {
 } from '../types';
 import { buildSystemPromptWithInstructions } from './fileParser';
 import type { ReadFileRequest, SearchCodeRequest } from './fileParser';
+import { extractPrdForContext, findPrdFile, PRD_PATH } from './prd';
 
 export interface BuildPayloadResult {
   payload: Record<string, unknown>;
@@ -303,6 +304,14 @@ function buildContextMemoryBlock(
   const pinnedMemory = (config.projectMemory || '').trim();
   if (pinnedMemory) {
     sections.push(`[Memori Proyek Tersimpan]:\n${pinnedMemory}`);
+  }
+
+  // Injeksi otomatis docs/PRD.md jika ada di workspace dan belum dipin sebagai [PRD TUJUAN]
+  if (findPrdFile(workspaceFiles) && !pinnedMemory.includes('[PRD TUJUAN]')) {
+    const prdContext = extractPrdForContext(workspaceFiles, 2200).trim();
+    if (prdContext) {
+      sections.push(`[Acuan ${PRD_PATH}]:\n${prdContext}`);
+    }
   }
 
   if (memoryLevel >= 2) {
