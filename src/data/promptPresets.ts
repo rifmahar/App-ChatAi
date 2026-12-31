@@ -12,27 +12,39 @@
  * Tambahkan preset baru di sini; panel di PromptPresetPanel.tsx otomatis mengikuti.
  */
 import {
+  Activity,
   Bell,
   Bug,
+  Database,
+  FileCode2,
   FileText,
   FlaskConical,
   Gauge,
+  GitBranch,
+  GitPullRequest,
   Globe,
+  HardDriveDownload,
   Image,
   KeyRound,
   LayoutDashboard,
   Link2,
+  Lock,
   Package,
   Rocket,
   SearchCheck,
+  Server,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Sparkles,
   Wand2,
+  Webhook,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
-export type PromptPresetCategory = 'apk' | 'web' | 'kualitas';
+export type PromptPresetCategory = 'apk' | 'web' | 'backend' | 'kualitas' | 'docs';
 
 export interface PromptPreset {
   id: string;
@@ -53,11 +65,39 @@ export function isPrdPreset(preset: PromptPreset): boolean {
 export const PROMPT_PRESET_CATEGORIES: Array<{
   id: PromptPresetCategory;
   label: string;
+  description: string;
   icon: LucideIcon;
 }> = [
-  { id: 'apk', label: 'Build APK', icon: Rocket },
-  { id: 'web', label: 'Build Web', icon: Globe },
-  { id: 'kualitas', label: 'Audit & Perbaikan', icon: SearchCheck },
+  {
+    id: 'apk',
+    label: 'Build APK',
+    description: 'Capacitor, Android Gradle, izin perangkat, offline sync, dan rilis APK.',
+    icon: Rocket,
+  },
+  {
+    id: 'web',
+    label: 'Build Web',
+    description: 'Aplikasi web baru, dashboard, landing page, PWA, auth, dan SEO.',
+    icon: Globe,
+  },
+  {
+    id: 'backend',
+    label: 'Backend & API',
+    description: 'Endpoint REST, skema database, integrasi Google API, webhook, dan debug CORS.',
+    icon: Server,
+  },
+  {
+    id: 'kualitas',
+    label: 'Audit & Perbaikan',
+    description: 'Audit kode, bug fix, keamanan, refactor, performa, test, dan review diff.',
+    icon: SearchCheck,
+  },
+  {
+    id: 'docs',
+    label: 'Docs, Git & Rilis',
+    description: 'README, dokumentasi API, spesifikasi PRD, changelog, dan CI/CD GitHub.',
+    icon: FileText,
+  },
 ];
 
 export const PROMPT_PRESETS: PromptPreset[] = [
@@ -236,6 +276,51 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 - Utamakan perubahan konfigurasi, bukan mengubah kode fitur.
 - Tampilkan estimasi penghematan tiap langkah bila memungkinkan.`,
   },
+  {
+    id: 'offline-storage-apk',
+    category: 'apk',
+    label: 'Offline Storage & Sync APK',
+    description: 'Simpan data lokal (SQLite/IndexedDB) + antrean sinkronisasi saat online.',
+    icon: HardDriveDownload,
+    prompt: `Tambahkan penyimpanan offline dan sinkronisasi otomatis pada aplikasi Android.
+
+## Konteks
+- Data yang perlu tetap tersedia offline: [mis. catatan, transaksi, riwayat chat]
+- Backend tujuan sinkronisasi: [REST API / Google Sheets / Firestore]
+
+## Tugas
+1. Rancang lapisan penyimpanan lokal (SQLite Capacitor atau IndexedDB) dengan skema versi.
+2. Buat antrean operasi offline (create/update/delete) beserta status sinkronisasi.
+3. Deteksi perubahan status jaringan dan kirim ulang antrean secara otomatis saat online.
+4. Tangani konflik data sederhana (mis. last-write-wins dengan timestamp server).
+
+## Aturan
+- Pastikan data tidak hilang saat aplikasi ditutup paksa.
+- Tampilkan indikator status offline/menunggu sinkronisasi yang jelas kepada pengguna.`,
+  },
+  {
+    id: 'apk-troubleshooting',
+    category: 'apk',
+    label: 'Perbaiki Error Build Gradle',
+    description: 'Bedah log error Gradle/SDK/Java dan kirim perbaikan minimal agar APK sukses build.',
+    icon: Wrench,
+    prompt: `Bantu perbaiki error build Gradle / Android berikut sampai APK bisa ter-build.
+
+## Log Error (WAJIB saya isi sebelum kirim)
+- Perintah yang dijalankan: [mis. ./gradlew assembleRelease]
+- Pesan error utama: [tempel baris error dari terminal di sini]
+- Versi Java / Android Studio / Node: [isi bila diketahui]
+
+## Tugas
+1. Identifikasi akar masalah (versi Java, AGP, Gradle wrapper, compileSdk, atau plugin Capacitor).
+2. Periksa file konfigurasi terkait (build.gradle, gradle-wrapper.properties, variables.gradle).
+3. Berikan perbaikan MINIMAL dalam blok patch siap-terapkan.
+4. Sertakan perintah clean & rebuild berurutan untuk verifikasi.
+
+## Aturan
+- Jangan menaikkan semua versi dependensi sekaligus tanpa alasan jelas.
+- Jelaskan mengapa error tersebut terjadi dalam bahasa sederhana.`,
+  },
 
   // ============ KATEGORI: AUDIT & PERBAIKAN ============
   {
@@ -383,8 +468,30 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 - Mock hanya batas eksternal (jaringan, waktu, angka acak) — bukan logika internal.`,
   },
   {
-    id: 'doc-readme',
+    id: 'code-review-pr',
     category: 'kualitas',
+    label: 'Review Perubahan / Diff',
+    description: 'Periksa regresi, edge case, dan kebersihan perubahan sebelum push ke GitHub.',
+    icon: GitPullRequest,
+    prompt: `Lakukan code review pada perubahan terbaru sebelum saya push ke GitHub. Jangan mengubah kode dulu.
+
+## Konteks
+- Ringkasan perubahan: [jelaskan fitur atau perbaikan yang baru dikerjakan]
+- File utama yang diubah: [sebutkan path, atau periksa file yang berubah di sandbox]
+
+## Tugas
+1. Cek potensi bug, regresi, atau kondisi batas (null, array kosong, gagal jaringan, double-click).
+2. Cek konsistensi tipe TypeScript, error handling, dan tidak ada secret/log sensitif tertinggal.
+3. Nilai apakah perubahan sudah minimal dan tidak menyentuh kode yang tidak relevan.
+4. Berikan rekomendasi pesan commit singkat (Conventional Commits) dalam bahasa Indonesia/Inggris.
+
+## Format Output
+- Daftar temuan: Blocker / Saran / Catatan Kecil beserta lokasi file & baris.
+- Tutup dengan status: Siap Push / Perlu Perbaikan Dulu.`,
+  },
+  {
+    id: 'doc-readme',
+    category: 'docs',
     label: 'Lengkapi README & Docs',
     description: 'README profesional: arsitektur, instalasi, skrip npm, dan konfigurasi env.',
     icon: FileText,
@@ -404,6 +511,92 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 ## Aturan
 - Gunakan bahasa Indonesia yang baku dan format Markdown yang rapi.
 - Sesuaikan instruksi instalasi dan skrip persis dengan package.json yang ada.`,
+  },
+  {
+    id: 'api-documentation',
+    category: 'docs',
+    label: 'Dokumentasi API & Endpoint',
+    description: 'Katalog route REST lengkap: method, parameter, contoh JSON, dan kode error.',
+    icon: FileCode2,
+    prompt: `Buat dokumentasi API lengkap berdasarkan seluruh route server yang ada di proyek ini.
+
+## Konteks
+- Folder route backend: [mis. server/routes/ atau server.ts]
+- Format output: [docs/API.md]
+
+## Tugas
+1. Daftar semua endpoint (Method | Path | Auth/Role | Deskripsi singkat).
+2. Untuk tiap endpoint, cantumkan header, query/body request, contoh respons sukses, dan contoh error.
+3. Jelaskan mekanisme autentikasi (token/cookie) dan kode status HTTP yang dipakai.
+4. Pastikan tidak ada secret/token asli dalam contoh dokumentasi.
+
+## Aturan
+- Sesuaikan nama field dan path persis dengan implementasi kode di sandbox.`,
+  },
+  {
+    id: 'prd-feature-spec',
+    category: 'docs',
+    label: 'Tulis Spesifikasi PRD Fitur',
+    description: 'Susun tujuan, non-tujuan, alur user, acceptance criteria, dan DoD ke PRD.md.',
+    icon: Sparkles,
+    supportsPrd: true,
+    prompt: `Susun dokumen spesifikasi PRD (docs/PRD.md) yang jelas dan dapat dieksekusi untuk fitur/proyek berikut.
+
+## Deskripsi Ide
+- Judul proyek / fitur: [isi nama fitur atau aplikasi]
+- Masalah yang ingin diselesaikan: [isi singkat]
+- Pengguna target & role: [mis. Admin dan User]
+
+## Tugas
+1. Tujuan produk & metrik keberhasilan.
+2. Non-tujuan (batasan yang sengaja tidak dikerjakan pada rilis ini).
+3. Fitur inti beserta alur pengguna (user flow) langkah demi langkah.
+4. Arsitektur & model data ringkas (disesuaikan dengan kode sandbox).
+5. Acceptance criteria & Definition of Done yang terukur.
+
+## Aturan
+- Tulis dalam Markdown yang rapi dan ringkas agar hemat konteks saat dibaca AI.`,
+  },
+  {
+    id: 'git-commit-release',
+    category: 'docs',
+    label: 'Catatan Rilis & Changelog',
+    description: 'Rangkum fitur baru, perbaikan bug, dan breaking change menjadi CHANGELOG.md.',
+    icon: GitBranch,
+    prompt: `Buatkan catatan rilis (release notes) dan entri CHANGELOG.md untuk versi terbaru.
+
+## Konteks
+- Versi rilis: [mis. v1.2.0]
+- Perubahan utama sejak rilis sebelumnya: [sebutkan singkat fitur/bug fix]
+
+## Tugas
+1. Kelompokkan perubahan ke: Fitur Baru (Added), Perubahan (Changed), Perbaikan (Fixed), Keamanan (Security).
+2. Sertakan catatan migrasi/konfigurasi jika ada env var baru di .env.example.
+3. Tulis ringkasan rilis singkat (2-3 kalimat) yang siap dibagikan ke pengguna.
+
+## Aturan
+- Gunakan bahasa Indonesia yang jelas, profesional, dan mudah dipindai.`,
+  },
+  {
+    id: 'ci-cd-github',
+    category: 'docs',
+    label: 'Workflow GitHub Actions CI/CD',
+    description: 'Automasi lint, type-check, build, dan verifikasi PR di .github/workflows.',
+    icon: Activity,
+    prompt: `Tambahkan workflow GitHub Actions (.github/workflows/ci.yml) untuk memverifikasi proyek otomatis.
+
+## Konteks
+- Stack proyek: [Node.js + Vite + TypeScript]
+- Branch utama: [main]
+
+## Tugas
+1. Buat workflow CI yang berjalan saat push dan pull_request ke branch utama.
+2. Jalankan instalasi dependensi (npm ci), type-check/lint, dan build produksi.
+3. Aktifkan cache npm agar workflow cepat dan hemat menit Actions.
+4. Tambahkan catatan opsional untuk deploy atau upload artifact hasil build.
+
+## Aturan
+- Jangan menulis secret langsung di YAML — gunakan sintaks secrets.* GitHub.`,
   },
 
   // ============ KATEGORI: BUILD WEB ============
@@ -469,5 +662,179 @@ export const PROMPT_PRESETS: PromptPreset[] = [
 2. Periksa variabel lingkungan yang diperlukan dan pastikan .env.example lengkap tanpa secret asli.
 3. Verifikasi penanganan error produksi, CORS/cookie, dan aset statis.
 4. Buat checklist langkah build, uji lokal, dan deployment berurutan.`,
+  },
+  {
+    id: 'landing-page-ui',
+    category: 'web',
+    label: 'Landing Page & Portfolio',
+    description: 'Halaman promosi modern: hero, keunggulan, bukti sosial, FAQ, dan CTA responsif.',
+    icon: Sparkles,
+    supportsPrd: true,
+    prompt: `Bangun landing page modern dan responsif untuk produk/layanan berikut.
+
+## Informasi Produk
+- Nama & tagline: [isi nama dan kalimat nilai utama]
+- Target audiens: [siapa pengunjung utama]
+- Aksi utama (CTA): [mis. Daftar Gratis / Hubungi WhatsApp / Unduh Aplikasi]
+
+## Tugas
+1. Susun alur bagian yang kuat: hero, fitur utama, cara kerja, testimoni/FAQ, dan footer.
+2. Pastikan tipografi rapi, kontras warna baik, dan nyaman dibuka di mobile maupun desktop.
+3. Gunakan ikon lucide-react yang konsisten tanpa placeholder rusak.
+4. Tambahkan meta title & description dasar di index.html.`,
+  },
+  {
+    id: 'web-pwa',
+    category: 'web',
+    label: 'Ubah Web ke PWA Offline',
+    description: 'Web App Manifest, service worker, cache aset statis, dan tombol install aplikasi.',
+    icon: Smartphone,
+    supportsPrd: true,
+    prompt: `Jadikan aplikasi web ini sebagai Progressive Web App (PWA) yang bisa dipasang di HP dan desktop.
+
+## Konteks
+- Nama aplikasi & warna tema: [isi nama pendek dan hex warna utama]
+- Halaman/aset yang perlu di-cache: [aset statis Vite / halaman utama]
+
+## Tugas
+1. Buat manifest.webmanifest lengkap (nama, ikon 192/512, display standalone, theme_color).
+2. Buat service worker dengan strategi cache yang aman (tidak meng-cache endpoint API sensitif).
+3. Tambahkan komponen tombol/banner instalasi aplikasi (beforeinstallprompt).
+4. Jelaskan cara menguji installability & mode offline lewat Chrome DevTools.`,
+  },
+  {
+    id: 'web-auth-role',
+    category: 'web',
+    label: 'Autentikasi & Role User',
+    description: 'Login/register, proteksi route/endpoint, serta pemisahan akses Admin dan User.',
+    icon: Lock,
+    supportsPrd: true,
+    prompt: `Rancang dan terapkan sistem autentikasi dengan pemisahan role (Admin & User).
+
+## Konteks
+- Metode login: [username+password / OAuth Google]
+- Penyimpanan user & sesi: [database server / Firebase Auth / lainnya]
+
+## Tugas
+1. Pastikan password selalu di-hash aman di server dan token sesi tidak disimpan di localStorage jika sensitif.
+2. Buat guard autentikasi & pengecekan role di sisi server (sumber kebenaran utama).
+3. Sembunyikan menu/aksi khusus Admin pada UI untuk akun User biasa.
+4. Tangani sesi kedaluwarsa dengan pesan yang jelas dan redirect ke halaman login.`,
+  },
+  {
+    id: 'web-seo-a11y',
+    category: 'web',
+    label: 'Optimasi SEO & Aksesibilitas',
+    description: 'OpenGraph, struktur heading semantik, navigasi keyboard, dan kontras WCAG.',
+    icon: SearchCheck,
+    prompt: `Tingkatkan SEO dan aksesibilitas (a11y) halaman web proyek ini.
+
+## Target
+- Halaman yang diaudit: [index.html dan komponen utama]
+
+## Tugas
+1. Lengkapi tag title, meta description, OpenGraph, Twitter card, dan lang pada HTML.
+2. Rapikan struktur heading semantik (h1–h3) dan atribut aria-label pada tombol ikon.
+3. Periksa navigasi keyboard (focus ring terlihat, Escape menutup modal).
+4. Identifikasi dan perbaiki elemen dengan kontras teks terlalu rendah di mode terang maupun gelap.`,
+  },
+
+  // ============ KATEGORI: BACKEND & API ============
+  {
+    id: 'rest-api-crud',
+    category: 'backend',
+    label: 'Endpoint REST API CRUD',
+    description: 'Route Express lengkap: create, read, update, delete dengan validasi & error handling.',
+    icon: Server,
+    supportsPrd: true,
+    prompt: `Buat endpoint REST API CRUD lengkap sesuai kebutuhan entitas berikut.
+
+## Spesifikasi
+- Nama resource / entitas: [mis. products / tasks / notes]
+- Field utama: [id, title, status, createdAt, dsb.]
+- Aturan akses: [publik / wajib login / khusus admin]
+
+## Tugas
+1. Buat route GET (list & detail), POST, PUT/PATCH, dan DELETE dengan kode status HTTP tepat.
+2. Validasi seluruh input payload (tipe, panjang, field wajib) sebelum diproses.
+3. Tambahkan middleware auth/role bila endpoint bersifat privat.
+4. Sertakan contoh request curl untuk pengujian cepat.`,
+  },
+  {
+    id: 'database-schema',
+    category: 'backend',
+    label: 'Desain Skema Database',
+    description: 'Rancang tabel/koleksi, relasi, indeks, constraint, dan strategi migrasi data.',
+    icon: Database,
+    supportsPrd: true,
+    prompt: `Rancang skema database yang rapi, terindeks, dan mudah dikembangkan untuk kebutuhan berikut.
+
+## Kebutuhan Data
+- Jenis database: [PostgreSQL / Firestore / SQLite / Google Sheets]
+- Entitas utama: [mis. Users, Projects, Messages, Logs]
+
+## Tugas
+1. Petakan setiap tabel/koleksi beserta kolom, tipe data, primary/foreign key, dan default value.
+2. Tentukan indeks yang diperlukan untuk query paling sering dipakai.
+3. Pertimbangkan aturan kepemilikan data antar pengguna agar tidak bocor.
+4. Sertakan contoh file skema atau struktur rule keamanan yang sesuai.`,
+  },
+  {
+    id: 'google-integration',
+    category: 'backend',
+    label: 'Integrasi Google Sheets / Drive',
+    description: 'Sinkronisasi data via Service Account server-side atau OAuth pengguna dengan aman.',
+    icon: Globe,
+    prompt: `Bantu rancang/perbaiki integrasi Google Sheets atau Google Drive pada proyek ini.
+
+## Konteks
+- Layanan: [Google Sheets / Google Drive]
+- Mode auth: [Service Account server-side / Sign in with Google OAuth]
+- Tujuan: [simpan config / backup riwayat JSON / baca data tabel]
+
+## Tugas
+1. Periksa pemisahan kredensial (private key hanya di server/.env; token OAuth di memori klien).
+2. Tangani error umum (quota, permission folder, token kedaluwarsa) dengan pesan bahasa Indonesia jelas.
+3. Pastikan akses dibatasi ke folder/spreadsheet yang ditentukan saja.
+4. Berikan daftar env var yang harus ditambahkan ke .env.example.`,
+  },
+  {
+    id: 'env-webhook',
+    category: 'backend',
+    label: 'Webhook & Retry Aman',
+    description: 'Verifikasi signature webhook, idempotency key, dan penanganan kegagalan jaringan.',
+    icon: Webhook,
+    prompt: `Tambahkan handler webhook yang aman dan tahan terhadap pengiriman ganda (retry).
+
+## Konteks
+- Sumber webhook: [GitHub / payment gateway / layanan pihak ketiga]
+- Aksi saat event diterima: [mis. simpan log / perbarui status / kirim notifikasi]
+
+## Tugas
+1. Verifikasi signature HMAC/secret header dengan perbandingan constant-time sebelum memproses body.
+2. Terapkan idempotency agar event yang dikirim ulang tidak dieksekusi dua kali.
+3. Kembalikan respons 2xx cepat dan tangani error pemrosesan tanpa membocorkan stack trace.
+4. Catat env var secret yang diperlukan di .env.example.`,
+  },
+  {
+    id: 'api-debugging',
+    category: 'backend',
+    label: 'Debug Error API & CORS',
+    description: 'Telusuri error 401/403/404/500, timeout, payload JSON rusak, atau blokir CORS.',
+    icon: Bug,
+    prompt: `Bantu telusuri dan perbaiki error request API berikut.
+
+## Detail Masalah
+- Endpoint & method: [mis. POST /api/chat]
+- Status HTTP / pesan error: [mis. 401 / 403 / 500 / CORS blocked / timeout]
+- Ringkasan payload (tanpa secret): [tempel struktur JSON]
+
+## Tugas
+1. Periksa alur frontend client → route Express → service eksternal untuk menemukan titik gagal.
+2. Periksa header Authorization/Cookie, konfigurasi CORS, batas ukuran body, dan timeout.
+3. Berikan perbaikan minimal lewat blok patch beserta cara verifikasi dengan curl/DevTools.
+
+## Aturan
+- Jangan mematikan pemeriksaan keamanan (seperti auth atau validasi URL) sebagai jalan pintas.`,
   },
 ];

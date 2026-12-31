@@ -24,8 +24,9 @@ import {
   X,
 } from 'lucide-react';
 import { PromptPresetPanel } from './PromptPresetPanel';
+import { ReasoningActivityCard } from './chat/ReasoningActivityCard';
 import { PrdBuilderModal, type SavePrdPayload } from './modals/PrdBuilderModal';
-import { isPrdPreset, PROMPT_PRESETS } from '../data/promptPresets';
+import { isPrdPreset, PROMPT_PRESETS, PROMPT_PRESET_CATEGORIES } from '../data/promptPresets';
 import type { PromptPreset } from '../data/promptPresets';
 import type {
   ChatMessage,
@@ -92,6 +93,7 @@ const FEATURED_PRESET_IDS = ['setup-android', 'bug-fix', 'doc-readme'];
 
 export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const reasoningPreRef = useRef<HTMLPreElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [presetPanelOpen, setPresetPanelOpen] = useState(false);
   const [usePrdOnPreset, setUsePrdOnPreset] = useState(true);
@@ -131,6 +133,12 @@ export function ChatPanel(props: ChatPanelProps) {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+  }, [props.messages, props.isStreaming]);
+
+  useEffect(() => {
+    const pre = reasoningPreRef.current;
+    if (!pre || !props.isStreaming) return;
+    pre.scrollTop = pre.scrollHeight;
   }, [props.messages, props.isStreaming]);
 
   useEffect(() => {
@@ -316,11 +324,8 @@ export function ChatPanel(props: ChatPanelProps) {
                   const Icon = item.icon;
                   const supportsPrd = isPrdPreset(item);
                   const categoryBadge =
-                    item.category === 'apk'
-                      ? 'Build APK'
-                      : item.category === 'web'
-                        ? 'Build Web'
-                        : 'Kualitas';
+                    PROMPT_PRESET_CATEGORIES.find((c) => c.id === item.category)?.label ||
+                    'Preset';
                   return (
                     <button
                       key={item.id}
@@ -412,6 +417,14 @@ export function ChatPanel(props: ChatPanelProps) {
               const isPayloadOpen = expandedPayloadId === msg.id;
               const isUserFilesOpen = expandedUserFilesId === msg.id;
               const isActiveStreamingMsg = props.isStreaming && msg.id === lastMessageId && !isUser;
+              // Saat streaming aktif, sembunyikan tag tool Sandbox (<read_file>/<search_code>)
+              // agar kartu animasi reasoning tetap tampil penuh saat AI sedang membaca file.
+              const displayMsgContent = isActiveStreamingMsg
+                ? msg.content
+                    .replace(/<(?:read_file|search_code)\b[^>]*\/?>(?:[\s\S]*?<\/(?:read_file|search_code)>)?/gi, '')
+                    .replace(/<(?:read_file|search_code)\b[\s\S]*$/i, '')
+                    .trim()
+                : msg.content;
               const isReasoningOpen =
                 expandedReasoningId === msg.id ||
                 (isActiveStreamingMsg &&
@@ -573,7 +586,10 @@ export function ChatPanel(props: ChatPanelProps) {
                                 : 'Riwayat penalaran AI'}
                             </span>
                           </div>
-                          <pre className="max-h-56 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                          <pre
+                            ref={isActiveStreamingMsg ? reasoningPreRef : undefined}
+                            className="max-h-56 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300"
+                          >
                             {msg.reasoningContent}
                           </pre>
                         </div>
@@ -596,9 +612,19 @@ export function ChatPanel(props: ChatPanelProps) {
                             </div>
                           )}
                         </div>
-                      ) : msg.content ? (
+                      ) : displayMsgContent ? (
                         <div className="space-y-3">
-                          <SafeMarkdown content={msg.content} />
+                          <SafeMarkdown content={isActiveStreamingMsg ? displayMsgContent : msg.content} />
+                          {isActiveStreamingMsg && (
+                            <ReasoningActivityCard
+                              elapsedSec={elapsedSec}
+                              timeoutSec={props.config.serverTimeoutSec || 300}
+                              hasContent={true}
+                              reasoningContent={msg.reasoningContent}
+                              sandboxReadFiles={msg.sandboxReadFiles}
+                              totalContextTokens={cu.totalTokens}
+                            />
+                          )}
                           {isPartialInterrupted && (
                             <div
                               className={`space-y-2.5 rounded-xl border px-4 py-3 text-[12.5px] leading-relaxed ${
@@ -648,29 +674,14 @@ export function ChatPanel(props: ChatPanelProps) {
                           )}
                         </div>
                       ) : isActiveStreamingMsg ? (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-2.5 text-[13.5px] text-slate-600 dark:text-slate-300">
-                            <span
-                              className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center"
-                              aria-hidden="true"
-                            >
-                              <span className="absolute inset-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600 dark:border-indigo-900 dark:border-t-indigo-400" />
-                              <Brain className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
-                            </span>
-                            <span>
-                              {msg.sandboxReadFiles && msg.sandboxReadFiles.length > 0
-                                ? `Melanjutkan penalaran setelah membaca ${msg.sandboxReadFiles.length} item (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
-                                : msg.reasoningContent
-                                ? `AI sedang melakukan penalaran (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`
-                                : `Menunggu respons dari model (${elapsedSec} dtk · batas ${props.config.serverTimeoutSec || 300} dtk)...`}
-                            </span>
-                          </div>
-                          {elapsedSec >= 15 && cu.totalTokens > 50_000 && (
-                            <p className="text-[12px] text-amber-600 dark:text-amber-400">
-                              Payload ~{formatTokenCount(cu.totalTokens)} token sedang diproses provider. Jika terlalu lama, klik Stop lalu gunakan Mode Sandbox Ringan atau edit parsial.
-                            </p>
-                          )}
-                        </div>
+                        <ReasoningActivityCard
+                          elapsedSec={elapsedSec}
+                          timeoutSec={props.config.serverTimeoutSec || 300}
+                          hasContent={false}
+                          reasoningContent={msg.reasoningContent}
+                          sandboxReadFiles={msg.sandboxReadFiles}
+                          totalContextTokens={cu.totalTokens}
+                        />
                       ) : (
                         <p className="text-[13.5px] italic text-slate-400">
                           Tidak ada teks jawaban yang diterima dari model.
@@ -1022,7 +1033,7 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             </div>
 
-            {/* Panel preset prompt — popover di atas input chat (desktop), bottom-sheet (mobile) */}
+            {/* Modal katalog preset prompt (tengah, luas, 2-kolom di desktop) */}
             <PromptPresetPanel
               open={presetPanelOpen}
               onClose={() => setPresetPanelOpen(false)}

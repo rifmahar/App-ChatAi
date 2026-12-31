@@ -679,7 +679,10 @@ function parseCurlSnippet(
           : parsedBody.max_tokens;
       if (detectedMaxTokens !== undefined) {
         const resolved = resolveMaxTokens(detectedMaxTokens);
-        ctx.draft.detectedMaxTokens = detectedMaxTokens;
+        ctx.draft.detectedMaxTokens =
+          typeof detectedMaxTokens === 'number' && Number.isFinite(detectedMaxTokens)
+            ? detectedMaxTokens
+            : null;
         ctx.draft.maxTokens = resolved.value;
         ctx.draft.maxTokensSource = resolved.source;
         if (resolved.note) {

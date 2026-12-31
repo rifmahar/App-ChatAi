@@ -1,21 +1,45 @@
 // Token sesi login pribadi hanya disimpan di memori JS aktif (tidak pernah di localStorage/sessionStorage).
 let appSessionToken = '';
+let appSessionEpoch = 0;
 let authRequiredCallback: (() => void) | null = null;
 
 export function setAppSessionToken(token: string): void {
-  appSessionToken = token.trim();
+  const next = token.trim();
+  if (next !== appSessionToken) {
+    appSessionToken = next;
+    appSessionEpoch += 1;
+  }
 }
 
 export function getAppSessionToken(): string {
   return appSessionToken;
 }
 
-export function clearAppSessionToken(): void {
-  appSessionToken = '';
+export function getAppSessionEpoch(): number {
+  return appSessionEpoch;
 }
 
-export function notifyAppAuthRequired(): void {
+export function clearAppSessionToken(): void {
+  if (appSessionToken) {
+    appSessionToken = '';
+    appSessionEpoch += 1;
+  }
+}
+
+export function notifyAppAuthRequired(failedToken?: string, failedEpoch?: number): void {
+  // Abaikan 401 dari request sesi sebelumnya atau request yang terlanjur berjalan sebelum login ulang selesai
+  if (failedEpoch !== undefined && failedEpoch !== appSessionEpoch) {
+    return;
+  }
+  if (failedToken !== undefined && failedToken !== appSessionToken) {
+    return;
+  }
+  // Jangan tampilkan error "Sesi login telah berakhir" jika saat ini memang belum ada token sesi aktif
+  if (!appSessionToken) {
+    return;
+  }
   appSessionToken = '';
+  appSessionEpoch += 1;
   authRequiredCallback?.();
 }
 
@@ -110,7 +134,15 @@ export async function fetchJsonSafe<T>(
   // Untuk POST/PUT/DELETE, pastikan 3xx dari proxy tidak diam-diam menurunkan method menjadi GET
   const effectiveTransportRetries = Math.max(2, maxHtmlRetries);
 
+  const startEpoch = appSessionEpoch;
+
   while (true) {
+    if (!isPublicAppAuth && appSessionEpoch !== startEpoch) {
+      throw new Error('Permintaan dibatalkan karena status sesi login telah berubah.');
+    }
+    const attemptToken = appSessionToken;
+    const attemptEpoch = appSessionEpoch;
+
     let res: Response;
     try {
       res = await fetch(input, {
@@ -180,7 +212,7 @@ export async function fetchJsonSafe<T>(
         typeof parsed === 'object' &&
         (parsed as { code?: string }).code === 'APP_AUTH_REQUIRED'
       ) {
-        notifyAppAuthRequired();
+        notifyAppAuthRequired(attemptToken, attemptEpoch);
       }
       return { status: res.status, ok: res.ok, data: parsed };
     } catch {

@@ -11,6 +11,8 @@ import {
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 jam
 const MAX_SESSIONS = 100;
+const MAX_REVOKED_JTIS = 500;
+const TOKEN_PREFIX = 'ksv1.';
 const LOGIN_WINDOW_MS = 10 * 60 * 1000; // 10 menit
 const MAX_FAILED_ATTEMPTS = 8;
 const USERNAME_REGEX = /^[a-z0-9._-]{3,32}$/;
@@ -26,6 +28,15 @@ interface AppSessionEntry {
   createdAt: number;
   expiresAt: number;
   user: PublicAppUser;
+  jti?: string;
+}
+
+interface SignedSessionPayload {
+  v: 1;
+  jti: string;
+  iat: number;
+  exp: number;
+  user: PublicAppUser;
 }
 
 interface RateLimitEntry {
@@ -35,8 +46,10 @@ interface RateLimitEntry {
 
 const globalAuthStore = globalThis as typeof globalThis & {
   __kodesyncAppSessions?: Map<string, AppSessionEntry>;
+  __kodesyncRevokedJtis?: Map<string, number>;
   __kodesyncLoginRate?: Map<string, RateLimitEntry>;
   __kodesyncLocalUsers?: SheetUserRecord[];
+  __kodesyncSessionSigningKey?: Buffer;
 };
 
 const LOCAL_USERS_FILE = path.resolve(process.cwd(), '.data', 'local-users.json');
@@ -75,8 +88,166 @@ function saveLocalUsersToDisk(users: SheetUserRecord[]): void {
 }
 
 const appSessions = (globalAuthStore.__kodesyncAppSessions ??= new Map());
+const revokedJtis = (globalAuthStore.__kodesyncRevokedJtis ??= new Map());
 const loginRateMap = (globalAuthStore.__kodesyncLoginRate ??= new Map());
 const localUsers = (globalAuthStore.__kodesyncLocalUsers ??= loadLocalUsersFromDisk());
+
+function getSessionSigningKey(): Buffer {
+  const explicitSecret = (process.env['APP_SESSION_SECRET'] || '').trim();
+  if (explicitSecret) {
+    return crypto
+      .createHmac('sha256', 'kodesync-explicit-session-key-v1')
+      .update(explicitSecret, 'utf8')
+      .digest();
+  }
+
+  // Derivasi kunci HMAC secara deterministik di memori dari secret deployment
+  // (identik di semua instance Cloud Run / restart milik deployment yang sama).
+  const candidateEnvKeys = [
+    'SHEETS_ENCRYPTION_KEY',
+    'APP_ADMIN_PASSWORD',
+    'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY',
+    'GITHUB_CLIENT_SECRET',
+    'GEMINI_API_KEY',
+    'OPENROUTER_API_KEY',
+    ...Object.keys(process.env).filter((k) => /^[A-Z][A-Z0-9_]{2,60}_API_KEY$/.test(k)),
+  ];
+  const uniqueKeys = Array.from(new Set(candidateEnvKeys)).sort();
+  const seedParts: string[] = [];
+  for (const key of uniqueKeys) {
+    const val = (process.env[key] || '').trim();
+    if (val) {
+      seedParts.push(`${key}=${val}`);
+    }
+  }
+  if (seedParts.length > 0) {
+    return crypto
+      .createHmac('sha256', 'kodesync-env-derived-session-key-v1')
+      .update(seedParts.join('\n'), 'utf8')
+      .digest();
+  }
+
+  if (!globalAuthStore.__kodesyncSessionSigningKey) {
+    globalAuthStore.__kodesyncSessionSigningKey = crypto.randomBytes(32);
+  }
+  return globalAuthStore.__kodesyncSessionSigningKey;
+}
+
+function encodeBase64Url(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/g, '');
+}
+
+function decodeBase64Url(input: string): Buffer | null {
+  if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  const padLen = (4 - (input.length % 4)) % 4;
+  const b64 = input.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat(padLen);
+  try {
+    return Buffer.from(b64, 'base64');
+  } catch {
+    return null;
+  }
+}
+
+function signTokenBody(body: string): string {
+  const mac = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(body, 'utf8')
+    .digest();
+  return encodeBase64Url(mac);
+}
+
+function pruneRevokedJtis(now: number): void {
+  for (const [jti, exp] of revokedJtis.entries()) {
+    if (exp <= now) revokedJtis.delete(jti);
+  }
+  while (revokedJtis.size >= MAX_REVOKED_JTIS) {
+    const oldest = revokedJtis.keys().next().value;
+    if (!oldest) break;
+    revokedJtis.delete(oldest);
+  }
+}
+
+function isJtiRevoked(jti: string): boolean {
+  const exp = revokedJtis.get(jti);
+  if (exp === undefined) return false;
+  if (exp <= Date.now()) {
+    revokedJtis.delete(jti);
+    return false;
+  }
+  return true;
+}
+
+function verifySignedSessionToken(token: string): AppSessionEntry | null {
+  if (!token || token.length > 2048 || !token.startsWith(TOKEN_PREFIX)) {
+    return null;
+  }
+  const rest = token.slice(TOKEN_PREFIX.length);
+  const dotIdx = rest.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === rest.length - 1 || rest.indexOf('.', dotIdx + 1) !== -1) {
+    return null;
+  }
+  const payloadB64 = rest.slice(0, dotIdx);
+  const sigB64 = rest.slice(dotIdx + 1);
+  const expectedSig = signTokenBody(`${TOKEN_PREFIX}${payloadB64}`);
+
+  const actualBuf = Buffer.from(sigB64, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return null;
+  }
+
+  const decoded = decodeBase64Url(payloadB64);
+  if (!decoded) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoded.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const p = parsed as Partial<SignedSessionPayload>;
+  if (
+    p.v !== 1 ||
+    typeof p.jti !== 'string' ||
+    p.jti.length < 8 ||
+    typeof p.iat !== 'number' ||
+    typeof p.exp !== 'number' ||
+    !Number.isFinite(p.exp) ||
+    p.exp <= Date.now()
+  ) {
+    return null;
+  }
+  if (isJtiRevoked(p.jti)) return null;
+
+  const u = p.user as Partial<PublicAppUser> | undefined;
+  if (
+    !u ||
+    typeof u.id !== 'string' ||
+    typeof u.username !== 'string' ||
+    typeof u.name !== 'string' ||
+    (u.role !== 'admin' && u.role !== 'user')
+  ) {
+    return null;
+  }
+
+  return {
+    createdAt: p.iat,
+    expiresAt: p.exp,
+    jti: p.jti,
+    user: {
+      id: u.id,
+      username: u.username,
+      name: u.name,
+      role: u.role,
+    },
+  };
+}
 
 export function getEnvAdminPassword(): string {
   return (process.env['APP_ADMIN_PASSWORD'] || '').trim();
@@ -379,11 +550,23 @@ export function createAppSession(user: PublicAppUser): { token: string; expiresA
     if (!oldestKey) break;
     appSessions.delete(oldestKey);
   }
-  const token = crypto.randomBytes(32).toString('hex');
+
+  const jti = crypto.randomBytes(16).toString('hex');
   const expiresAt = now + SESSION_TTL_MS;
+  const payload: SignedSessionPayload = {
+    v: 1,
+    jti,
+    iat: now,
+    exp: expiresAt,
+    user,
+  };
+  const body = `${TOKEN_PREFIX}${encodeBase64Url(JSON.stringify(payload))}`;
+  const token = `${body}.${signTokenBody(body)}`;
+
   appSessions.set(token, {
     createdAt: now,
     expiresAt,
+    jti,
     user,
   });
   return { token, expiresAt };
@@ -399,13 +582,27 @@ export function extractAppSessionToken(req: Request): string {
 
 export function getAppSession(token: string): AppSessionEntry | null {
   if (!token) return null;
-  const entry = appSessions.get(token);
-  if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    appSessions.delete(token);
-    return null;
+  const now = Date.now();
+  const cached = appSessions.get(token);
+  if (cached) {
+    if (cached.expiresAt <= now || (cached.jti && isJtiRevoked(cached.jti))) {
+      appSessions.delete(token);
+      return null;
+    }
+    return cached;
   }
-  return entry;
+
+  // Fallback stateless untuk multi-instance Cloud Run atau setelah container restart
+  const verified = verifySignedSessionToken(token);
+  if (!verified) return null;
+
+  while (appSessions.size >= MAX_SESSIONS) {
+    const oldestKey = appSessions.keys().next().value;
+    if (!oldestKey) break;
+    appSessions.delete(oldestKey);
+  }
+  appSessions.set(token, verified);
+  return verified;
 }
 
 export function isValidAppSession(token: string): boolean {
@@ -413,7 +610,14 @@ export function isValidAppSession(token: string): boolean {
 }
 
 export function revokeAppSession(token: string): void {
-  if (token) appSessions.delete(token);
+  if (!token) return;
+  const cached = appSessions.get(token);
+  appSessions.delete(token);
+  const entry = cached || verifySignedSessionToken(token);
+  if (entry?.jti) {
+    pruneRevokedJtis(Date.now());
+    revokedJtis.set(entry.jti, entry.expiresAt);
+  }
 }
 
 export function checkLoginRateLimit(ipKey: string): { allowed: boolean; retryAfterSec?: number } {

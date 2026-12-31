@@ -4,7 +4,7 @@
  * Token sesi hanya disimpan di memori JS (via lib/api.ts), tidak pernah
  * ditulis ke localStorage maupun sessionStorage.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   appAuthGetStatus,
   appAuthLogin,
@@ -34,9 +34,13 @@ export function useAppAuth({ pushToast, onLoggedOut }: UseAppAuthOptions) {
   const [isAppAuthSubmitting, setIsAppAuthSubmitting] = useState(false);
 
   const isAdmin = appUser?.role === 'admin';
+  const isAuthenticatedRef = useRef(appAuthenticated);
+  isAuthenticatedRef.current = appAuthenticated;
 
   useEffect(() => {
     onAppAuthRequired(() => {
+      if (!isAuthenticatedRef.current) return;
+      isAuthenticatedRef.current = false;
       setAppAuthenticated(false);
       setAppUser(null);
       setAppAuthError('Sesi login telah berakhir. Silakan masuk kembali.');

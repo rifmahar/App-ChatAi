@@ -2,6 +2,8 @@ import type { OpenRouterKeyInfo, OpenRouterModel } from '../types';
 import { detectTruncatedOutput } from './fileParser';
 import {
   fetchJsonSafe,
+  getAppSessionEpoch,
+  getAppSessionToken,
   isHtmlPayload,
   isProxyMethodDowngrade404,
   isRedirectResponse,
@@ -195,8 +197,16 @@ export async function sendOpenRouterPayload(
   let contentType = '';
   let bufferedBodyText: string | null = null;
   const maxAttempts = 3;
+  const startEpoch = getAppSessionEpoch();
+  let lastAttemptToken = getAppSessionToken();
+  let lastAttemptEpoch = startEpoch;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (getAppSessionEpoch() !== startEpoch) {
+      throw new Error('Permintaan chat dibatalkan karena status sesi login telah berubah.');
+    }
+    lastAttemptToken = getAppSessionToken();
+    lastAttemptEpoch = getAppSessionEpoch();
     try {
       res = await fetch('/api/provider/chat', {
         method: 'POST',
@@ -274,7 +284,7 @@ export async function sendOpenRouterPayload(
       const parsed = JSON.parse(errText) as { error?: string; code?: string };
       if (parsed.error) msg = parsed.error;
       if (res.status === 401 && parsed.code === 'APP_AUTH_REQUIRED') {
-        notifyAppAuthRequired();
+        notifyAppAuthRequired(lastAttemptToken, lastAttemptEpoch);
       }
     } catch {
       if (errText) msg = errText.slice(0, 300);
