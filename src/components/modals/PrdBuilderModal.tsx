@@ -156,7 +156,8 @@ export function PrdBuilderModal({
     setDirectStack('');
     // Prefill tugas dari kotak chat agar user tidak mengetik dua kali.
     setDirectTask(initialTask.trim());
-    setProductIdea(initialTask.trim());
+    // Kolom Product Idea selalu kosong — ide ditulis user dari nol.
+    setProductIdea('');
     setDirectEnhanced('');
     setIsEnhancing(false);
 
@@ -550,7 +551,6 @@ export function PrdBuilderModal({
                   value={productIdea}
                   onChange={(e) => setProductIdea(e.target.value)}
                   disabled={isProcessing}
-                  placeholder="Aplikasi kasir offline untuk UMKM dengan laporan harian..."
                   className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13.5px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <p className="text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">

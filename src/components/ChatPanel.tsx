@@ -6,20 +6,21 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Cloud,
   Code2,
+  Eraser,
   FileDiff,
   FolderTree,
+  GitBranch,
+  Globe,
   KeyRound,
   Loader2,
   Paperclip,
   Play,
   Rocket,
   RotateCcw,
-  SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Square,
-  Trash2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -46,7 +47,6 @@ import type {
 import { CURATED_OPENROUTER_MODELS } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
 import { SafeMarkdown } from '../lib/markdown';
-import { GoogleSignInButton } from './common/GoogleSignInButton';
 import { enhanceUserPrompt } from '../lib/promptEnhancer';
 
 interface ChatPanelProps {
@@ -88,14 +88,7 @@ interface ChatPanelProps {
   onSavePrdDocument: (opts: SavePrdPayload) => void;
 }
 
-const QUICK_MODELS = [
-  { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4' },
-  { id: 'openai/gpt-4.1', label: 'GPT-4.1' },
-  { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1' },
-];
-
-const FEATURED_PRESET_IDS = ['setup-android', 'bug-fix', 'doc-readme'];
+/** Preset unggulan: 3 preset non-build pertama (kategori Build lewat menu Build). */
 
 export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -103,6 +96,8 @@ export function ChatPanel(props: ChatPanelProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [presetPanelOpen, setPresetPanelOpen] = useState(false);
   const [buildModalOpen, setBuildModalOpen] = useState(false);
+  // Preselect jenis build saat modal dibuka dari tombol aksi hero (Build APK/Web).
+  const [buildPreselect, setBuildPreselect] = useState<BuildCategoryId | null>(null);
   const [prdModalOpen, setPrdModalOpen] = useState(false);
   const [prdPreset, setPrdPreset] = useState<PromptPreset | null>(null);
   // Konteks build aktif (dari menu Build) — dipakai mode "Add New PRD".
@@ -125,10 +120,7 @@ export function ChatPanel(props: ChatPanelProps) {
     []
   );
 
-  const featuredPresets = useMemo(
-    () => nonBuildPresets.filter((p) => FEATURED_PRESET_IDS.includes(p.id)),
-    [nonBuildPresets]
-  );
+  const featuredPresets = useMemo(() => nonBuildPresets.slice(0, 3), [nonBuildPresets]);
 
   // finalPrompt berisi hasil enhance (alur sisipkan); tanpa itu pakai preset apa adanya.
   const handleSelectPreset = (preset: PromptPreset, finalPrompt?: string): void => {
@@ -148,13 +140,6 @@ export function ChatPanel(props: ChatPanelProps) {
   // "Lanjut ke PRD": buka PrdBuilderModal mode "Add New PRD" dengan konteks build.
   const handleBuildContinueToPrd = (ctx: BuildContext): void => {
     setBuildContext(ctx);
-    setPrdPreset(null);
-    setPrdModalOpen(true);
-  };
-
-  // Pintu "PRD.md — Next Project" dari BuildModal: tanpa konteks build.
-  const handleOpenStandalonePrd = (): void => {
-    setBuildContext(null);
     setPrdPreset(null);
     setPrdModalOpen(true);
   };
@@ -295,35 +280,48 @@ export function ChatPanel(props: ChatPanelProps) {
               .
             </h1>
             <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-slate-500 dark:text-slate-400">
-              Hubungkan Gemini, Claude, GPT, DeepSeek, dan provider favorit Anda dari satu tempat. Sandbox ringan menjaga payload tetap efisien hingga 1 juta token — lalu Push ke GitHub dengan percaya diri.
+              Hubungkan AI favorit Anda, bangun aplikasi, lalu Push ke GitHub — dari satu tempat.
             </p>
 
-            {/* Quick Model Switcher: pintasan model populer lintas provider */}
-            <div className="mt-5 flex flex-wrap items-center gap-1.5">
-              {QUICK_MODELS.map((m) => {
-                const isActive = props.config.model === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => props.onSelectModel(m.id)}
-                    className={`rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                      isActive
-                        ? 'border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700 dark:hover:bg-indigo-500'
-                        : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                );
-              })}
+            {/* Aksi utama: Build APK/Web, Katalog Preset, Sync GitHub */}
+            <div className="mt-5 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => props.onOpenSettingsTab('openrouter')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-600 transition-colors hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
+                onClick={() => {
+                  setBuildPreselect('apk');
+                  setBuildModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-rose-700 dark:hover:bg-rose-500 whitespace-nowrap"
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                Payload & Model Lain
+                <Smartphone className="h-4 w-4" />
+                Build APK
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBuildPreselect('web');
+                  setBuildModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-rose-700 dark:hover:bg-rose-500 whitespace-nowrap"
+              >
+                <Globe className="h-4 w-4" />
+                Build Web
+              </button>
+              <button
+                type="button"
+                onClick={() => setPresetPanelOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-[12.5px] font-semibold text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:text-indigo-200 whitespace-nowrap"
+              >
+                <Wand2 className="h-4 w-4" />
+                Katalog Preset
+              </button>
+              <button
+                type="button"
+                onClick={() => props.onOpenSettingsTab('github')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-[12.5px] font-semibold text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500 dark:hover:text-indigo-200 whitespace-nowrap"
+              >
+                <GitBranch className="h-4 w-4" />
+                Sync GitHub
               </button>
             </div>
 
@@ -396,47 +394,7 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
             </div>
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex min-w-0 items-center gap-2.5 text-[12.5px] text-slate-600 dark:text-slate-300">
-                <Cloud className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
-                {props.driveConnected ? (
-                  <span>
-                    {props.driveMode === 'server-sa'
-                      ? `Google Drive otomatis aktif${props.driveOwnerLabel ? ` (${props.driveOwnerLabel})` : ''} · ${props.driveSavedRepoCount} file JSON siap dipulihkan.`
-                      : `Google Drive terhubung (${props.driveSavedRepoCount} file JSON riwayat chat tersimpan).`}
-                  </span>
-                ) : (
-                  <span>
-                    Simpan &amp; pulihkan riwayat chat JSON per user &amp; repo di Google Drive.
-                  </span>
-                )}
-              </div>
-              {props.driveConnected ? (
-                <div className="flex shrink-0 items-center gap-2">
-                  {props.activeDriveRepoFile && (
-                    <button
-                      type="button"
-                      onClick={props.onRestoreActiveDriveChat}
-                      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-700"
-                    >
-                      Pulihkan Chat {props.activeDriveRepoFile.repoFullName}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => props.onOpenSettingsTab('context')}
-                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-indigo-950"
-                  >
-                    Kelola File Drive
-                  </button>
-                </div>
-              ) : (
-                <GoogleSignInButton
-                  onClick={props.onSignInDrive}
-                  isSigningIn={props.isSigningInDrive}
-                />
-              )}
-            </div>
+
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-7 pb-4">
@@ -1040,16 +998,16 @@ export function ChatPanel(props: ChatPanelProps) {
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
-                {props.messages.length > 0 && !props.isStreaming && (
-                  <button
-                    type="button"
-                    onClick={props.onClearChat}
-                    title="Bersihkan percakapan"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950 dark:hover:text-rose-300"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => props.onInputChange('')}
+                  disabled={!props.inputValue.trim() || props.isStreaming}
+                  title="Bersihkan isi kotak input"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-rose-600 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-rose-950 dark:hover:text-rose-300 whitespace-nowrap"
+                >
+                  <Eraser className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Bersihkan</span>
+                </button>
 
                 <button
                   type="button"
@@ -1104,10 +1062,13 @@ export function ChatPanel(props: ChatPanelProps) {
 
       <BuildModal
         open={buildModalOpen}
-        onClose={() => setBuildModalOpen(false)}
+        initialType={buildPreselect}
+        onClose={() => {
+          setBuildModalOpen(false);
+          setBuildPreselect(null);
+        }}
         onContinueToChat={handleBuildContinueToChat}
         onContinueToPrd={handleBuildContinueToPrd}
-        onOpenStandalonePrd={handleOpenStandalonePrd}
       />
 
       <PrdBuilderModal

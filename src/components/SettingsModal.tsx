@@ -312,6 +312,7 @@ export function SettingsModal(props: SettingsModalProps) {
             onRefreshSheetsStatus={props.onRefreshSheetsStatus}
             onLoadSheet={props.onLoadSheet}
             onRequestSaveSheet={props.onRequestSaveSheet}
+            driveHistory={props.driveHistory}
           />
         )}
 

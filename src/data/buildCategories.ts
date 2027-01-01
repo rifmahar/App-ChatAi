@@ -10,7 +10,7 @@
  *   (chip deteksi saran di kotak chat utama).
  */
 import type { ReactElement } from 'react';
-import { FileText, Globe, Smartphone } from 'lucide-react';
+import { Globe, Smartphone } from 'lucide-react';
 
 /** Kategori preset yang dianggap "Build". */
 export const BUILD_CATEGORY_IDS = ['apk', 'web'] as const;
@@ -176,6 +176,27 @@ export const DESIGN_SKILLS: DesignSkill[] = [
   },
 ];
 
+/**
+ * Deteksi otomatis: pasangan CSS Framework / UI Kit yang cocok untuk tiap
+ * Framework. Dipakai BuildModal untuk memilih styling seketika saat user
+ * memilih Framework (masih bisa diganti manual setelahnya).
+ */
+export const RECOMMENDED_STYLING: Record<BuildCategoryId, Record<string, string>> = {
+  web: {
+    'react-vite': 'tailwind',
+    next: 'shadcn',
+    vue: 'tailwind',
+    svelte: 'tailwind',
+    astro: 'tailwind',
+  },
+  apk: {
+    flutter: 'material3',
+    kotlin: 'material3',
+    rn: 'tamagui',
+    capacitor: 'material3',
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Konteks build — disisipkan ke chat utama / digabung saat generate PRD
 // ---------------------------------------------------------------------------
@@ -227,10 +248,3 @@ export const FEATURE_SUGGESTIONS: FeatureSuggestion[] = [
   { id: 'payment', label: '+ Pembayaran', sentence: 'Sertakan alur pembayaran sederhana.' },
 ];
 
-/** Pintu ketiga di BuildModal: PRD.md mandiri untuk proyek berikutnya. */
-export const STANDALONE_PRD_DOOR: BuildTypeMeta = {
-  id: 'web', // tidak dipakai sebagai kategori preset — hanya metadata pintu
-  label: 'PRD.md — Next Project',
-  description: 'Susun dokumen PRD baru tanpa konteks build — untuk merencanakan proyek berikutnya.',
-  icon: <FileText className="h-5 w-5" />,
-};

@@ -7,6 +7,10 @@ import {
   Table2,
 } from 'lucide-react';
 import type { GlobalSheetsStatus } from '../../lib/googleSheets';
+import {
+  DriveChatHistorySection,
+  type DriveChatHistorySectionProps,
+} from './DriveChatHistorySection';
 
 interface GoogleSheetsTabProps {
   globalSheetsStatus: GlobalSheetsStatus;
@@ -20,6 +24,8 @@ interface GoogleSheetsTabProps {
   onRefreshSheetsStatus: () => void;
   onLoadSheet: () => void;
   onRequestSaveSheet: () => void;
+  /** Riwayat chat Google Drive — dipindah dari halaman utama ke tab ini. */
+  driveHistory: DriveChatHistorySectionProps;
 }
 
 export function GoogleSheetsTab({
@@ -34,6 +40,7 @@ export function GoogleSheetsTab({
   onRefreshSheetsStatus,
   onLoadSheet,
   onRequestSaveSheet,
+  driveHistory,
 }: GoogleSheetsTabProps) {
   const [sheetIdInput, setSheetIdInput] = useState('');
 
@@ -257,6 +264,9 @@ export function GoogleSheetsTab({
           </div>
         )}
       </div>
+
+      {/* Riwayat Chat Google Drive — dipindah dari halaman utama agar hero chat bersih */}
+      <DriveChatHistorySection {...driveHistory} />
     </div>
   );
 }

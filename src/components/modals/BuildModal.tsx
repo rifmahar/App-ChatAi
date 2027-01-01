@@ -19,7 +19,7 @@ import {
   BUILD_TYPES,
   DESIGN_SKILLS,
   FRONTEND_STACKS,
-  STANDALONE_PRD_DOOR,
+  RECOMMENDED_STYLING,
   buildBuildContextSummary,
   type BuildCategoryId,
   type BuildContext,
@@ -27,21 +27,21 @@ import {
 
 interface BuildModalProps {
   open: boolean;
+  /** Jenis build yang langsung terbuka (dari tombol aksi hero Build APK/Web). */
+  initialType?: BuildCategoryId | null;
   onClose: () => void;
   /** Sisipkan ringkasan konteks build ke kotak chat utama (ide ditulis user di chat). */
   onContinueToChat: (summary: string) => void;
   /** Lanjut ke modal Add New PRD dengan konteks build terpilih. */
   onContinueToPrd: (ctx: BuildContext) => void;
-  /** Buka PRD.md mandiri (next project, tanpa konteks build). */
-  onOpenStandalonePrd: () => void;
 }
 
 export function BuildModal({
   open,
+  initialType = null,
   onClose,
   onContinueToChat,
   onContinueToPrd,
-  onOpenStandalonePrd,
 }: BuildModalProps): ReactElement | null {
   const [activeType, setActiveType] = useState<BuildCategoryId | null>(null);
   const [frameworkId, setFrameworkId] = useState('');
@@ -54,8 +54,11 @@ export function BuildModal({
       setFrameworkId('');
       setStylingId('');
       setSkillId('');
+      return;
     }
-  }, [open]);
+    // Preselect dari tombol aksi hero: langsung masuk langkah konfigurasi.
+    if (initialType) setActiveType(initialType);
+  }, [open, initialType]);
 
   useEffect(() => {
     if (!open) return;
@@ -140,7 +143,7 @@ export function BuildModal({
         {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {!activeType ? (
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-2">
               {BUILD_TYPES.map((type) => (
                 <button
                   key={type.id}
@@ -159,24 +162,6 @@ export function BuildModal({
                   </span>
                 </button>
               ))}
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenStandalonePrd();
-                }}
-                className="group flex flex-col items-start rounded-2xl border border-slate-200 bg-white p-4 text-left transition-all hover:border-sky-400 hover:bg-sky-50/50 hover:shadow-xs dark:border-slate-800 dark:bg-slate-950 dark:hover:border-sky-500 dark:hover:bg-sky-950/30"
-              >
-                <span className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-sky-50 text-sky-600 transition-colors group-hover:bg-sky-600 group-hover:text-white dark:bg-sky-950/60 dark:text-sky-400">
-                  <FileText className="h-5 w-5" />
-                </span>
-                <span className="text-[14px] font-semibold text-slate-900 group-hover:text-sky-700 dark:text-white dark:group-hover:text-sky-300">
-                  {STANDALONE_PRD_DOOR.label}
-                </span>
-                <span className="mt-1 text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">
-                  {STANDALONE_PRD_DOOR.description}
-                </span>
-              </button>
             </div>
           ) : (
             <>
@@ -213,7 +198,16 @@ export function BuildModal({
                             key={opt.id}
                             type="button"
                             title={opt.note}
-                            onClick={() => setFrameworkId(active ? '' : opt.id)}
+                            onClick={() => {
+                              if (active) {
+                                setFrameworkId('');
+                                return;
+                              }
+                              setFrameworkId(opt.id);
+                              // Deteksi otomatis: pilih CSS Framework/UI Kit yang cocok.
+                              const rec = RECOMMENDED_STYLING[activeType][opt.id];
+                              if (rec) setStylingId(rec);
+                            }}
                             className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
                               active
                                 ? 'border-indigo-500 bg-indigo-600 text-white'
@@ -229,6 +223,9 @@ export function BuildModal({
                     <div className="space-y-1.5">
                       <span className="block text-[11.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                         {stackMeta.stylingLabel}
+                        <span className="ml-1.5 font-normal normal-case tracking-normal text-slate-400/80 dark:text-slate-500/80">
+                          (otomatis sesuai framework)
+                        </span>
                       </span>
                       {stackMeta.styling.map((opt) => {
                         const active = stylingId === opt.id;
@@ -297,6 +294,18 @@ export function BuildModal({
                 </div>
               </section>
 
+              {/* Tambahkan PRD.md — berada tepat di bawah seksi Design Skill */}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleContinueToPrd}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-[12px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>Tambahkan PRD.md</span>
+                </button>
+              </div>
+
               <p className="text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
                 Selanjutnya Anda mengetik ide build dengan kata-kata sendiri. Pilihan di atas otomatis
                 menjadi konteks (lampiran) yang dikombinasikan saat prompt di-enhance atau PRD di-generate.
@@ -308,14 +317,6 @@ export function BuildModal({
         {/* Footer — hanya di langkah konfigurasi */}
         {activeType && (
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-200 px-5 py-3 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={handleContinueToPrd}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-[12px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-900/50"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Lanjut ke PRD</span>
-            </button>
             <button
               type="button"
               onClick={handleContinueToChat}
