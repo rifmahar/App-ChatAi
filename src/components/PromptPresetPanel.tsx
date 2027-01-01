@@ -9,42 +9,63 @@ import {
   ArrowLeft,
   ArrowRight,
   Eye,
-  FileText,
+  Loader2,
   Search,
   Wand2,
   X,
 } from 'lucide-react';
 import {
-  isPrdPreset,
   PROMPT_PRESETS,
   PROMPT_PRESET_CATEGORIES,
 } from '../data/promptPresets';
+import { enhanceUserPrompt } from '../lib/promptEnhancer';
+import type { OpenRouterConfig } from '../types';
+import { isBuildCategory } from '../data/buildCategories';
 import type { PromptPreset, PromptPresetCategory } from '../data/promptPresets';
 
 interface PromptPresetPanelProps {
   open: boolean;
   onClose: () => void;
-  /** Dipanggil dengan objek preset lengkap agar pemanggil dapat membuka modal PRD bila relevan */
-  onSelectPreset: (preset: PromptPreset) => void;
-  usePrdOnPreset: boolean;
-  onToggleUsePrd: (val: boolean) => void;
+  /** Config provider aktif — dipakai untuk enhance sisipan di belakang layar */
+  config: OpenRouterConfig;
+  /** Dipanggil saat preset dipakai; finalPrompt berisi hasil enhance (alur sisipkan) */
+  onSelectPreset: (preset: PromptPreset, finalPrompt?: string) => void;
 }
 
 export function PromptPresetPanel({
   open,
   onClose,
+  config,
   onSelectPreset,
-  usePrdOnPreset,
-  onToggleUsePrd,
 }: PromptPresetPanelProps) {
   const [activeCategory, setActiveCategory] = useState<'semua' | PromptPresetCategory>('semua');
   const [searchQuery, setSearchQuery] = useState('');
   const [previewPreset, setPreviewPreset] = useState<PromptPreset | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Alur pemakaian preset: pilih "Gunakan Langsung" atau "Sisipkan dengan
+  // Tambahan Perintah" (di-enhance di belakang layar sebelum masuk kotak chat).
+  const [pendingPreset, setPendingPreset] = useState<PromptPreset | null>(null);
+  const [insertStep, setInsertStep] = useState<'choice' | 'input'>('choice');
+  const [extraCommand, setExtraCommand] = useState('');
+  const [isEnhancing, setIsEnhancing] = useState(false);
+  const [enhanceError, setEnhanceError] = useState('');
+  const enhanceAbortRef = useRef<AbortController | null>(null);
+
+  const resetPendingPreset = (): void => {
+    enhanceAbortRef.current?.abort();
+    enhanceAbortRef.current = null;
+    setPendingPreset(null);
+    setInsertStep('choice');
+    setExtraCommand('');
+    setIsEnhancing(false);
+    setEnhanceError('');
+  };
+
   useEffect(() => {
     if (!open) {
       setPreviewPreset(null);
+      resetPendingPreset();
       return;
     }
     const timer = window.setTimeout(() => {
@@ -52,7 +73,9 @@ export function PromptPresetPanel({
     }, 40);
     const handleKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
-        if (previewPreset) {
+        if (pendingPreset) {
+          resetPendingPreset();
+        } else if (previewPreset) {
           setPreviewPreset(null);
         } else {
           onClose();
@@ -64,19 +87,29 @@ export function PromptPresetPanel({
       window.clearTimeout(timer);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open, onClose, previewPreset]);
+  }, [open, onClose, previewPreset, pendingPreset]);
+
+  // Preset panel khusus preset non-build — kategori Build (APK/Web) dipisah ke BuildModal.
+  const nonBuildPresets = useMemo(
+    () => PROMPT_PRESETS.filter((p) => !isBuildCategory(p.category)),
+    []
+  );
+  const visibleCategories = useMemo(
+    () => PROMPT_PRESET_CATEGORIES.filter((c) => !isBuildCategory(c.id)),
+    []
+  );
 
   const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { semua: PROMPT_PRESETS.length };
-    for (const cat of PROMPT_PRESET_CATEGORIES) {
-      counts[cat.id] = PROMPT_PRESETS.filter((p) => p.category === cat.id).length;
+    const counts: Record<string, number> = { semua: nonBuildPresets.length };
+    for (const cat of visibleCategories) {
+      counts[cat.id] = nonBuildPresets.filter((p) => p.category === cat.id).length;
     }
     return counts;
-  }, []);
+  }, [nonBuildPresets, visibleCategories]);
 
   const visiblePresets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return PROMPT_PRESETS.filter((preset) => {
+    return nonBuildPresets.filter((preset) => {
       if (activeCategory !== 'semua' && preset.category !== activeCategory) {
         return false;
       }
@@ -87,13 +120,13 @@ export function PromptPresetPanel({
         preset.prompt.toLowerCase().includes(q)
       );
     });
-  }, [activeCategory, searchQuery]);
+  }, [nonBuildPresets, activeCategory, searchQuery]);
 
   const activeCategoryMeta = useMemo(() => {
     if (activeCategory === 'semua') {
       return {
         label: 'Semua Preset',
-        description: 'Kumpulan template terstruktur untuk Build APK, Web, Backend, Audit, dan Dokumentasi.',
+        description: 'Kumpulan template aturan & standar untuk Backend & API, Audit, dan Dokumentasi.',
       };
     }
     const found = PROMPT_PRESET_CATEGORIES.find((c) => c.id === activeCategory);
@@ -106,8 +139,59 @@ export function PromptPresetPanel({
   if (!open) return null;
 
   const handleChoosePreset = (preset: PromptPreset): void => {
-    onSelectPreset(preset);
+    // Jangan langsung memakai preset — tampilkan pilihan: langsung atau sisipkan.
+    setPreviewPreset(null);
+    setPendingPreset(preset);
+    setInsertStep('choice');
+    setExtraCommand('');
+    setEnhanceError('');
+  };
+
+  const handleUseDirect = (): void => {
+    if (!pendingPreset) return;
+    onSelectPreset(pendingPreset);
+    resetPendingPreset();
     onClose();
+  };
+
+  // Alur sisipkan: preset (sebagai template) + perintah tambahan pengguna
+  // di-enhance di belakang layar, hasil akhirnya masuk ke kotak input utama.
+  const handleConfirmInsert = async (): Promise<void> => {
+    if (!pendingPreset) return;
+    const extra = extraCommand.trim();
+    if (!extra) {
+      setEnhanceError('Tulis fokus/perintah tambahan terlebih dahulu.');
+      return;
+    }
+    setEnhanceError('');
+    setIsEnhancing(true);
+    const controller = new AbortController();
+    enhanceAbortRef.current = controller;
+    try {
+      const enhanced = await enhanceUserPrompt({
+        config,
+        currentInput: extra,
+        selectedPresetPrompt: pendingPreset.prompt,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const finalPrompt =
+        enhanced ||
+        `${pendingPreset.prompt}\n\n## Fokus Tambahan dari Pengguna:\n${extra}`;
+      onSelectPreset(pendingPreset, finalPrompt);
+      resetPendingPreset();
+      onClose();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setEnhanceError(
+        'Gagal meng-enhance prompt. Periksa koneksi provider, atau gunakan "Gunakan Langsung".'
+      );
+    } finally {
+      if (enhanceAbortRef.current === controller) {
+        enhanceAbortRef.current = null;
+      }
+      setIsEnhancing(false);
+    }
   };
 
   return (
@@ -137,7 +221,7 @@ export function PromptPresetPanel({
                 Preset Prompt
               </h2>
               <p className="truncate text-[12px] text-slate-500 dark:text-slate-400">
-                {PROMPT_PRESETS.length} template terstruktur — preset bertanda PRD dapat memproses docs/PRD.md
+                {nonBuildPresets.length} template aturan & standar prompt — build APK/Web ada di menu Build
               </p>
             </div>
           </div>
@@ -196,7 +280,7 @@ export function PromptPresetPanel({
           >
             Semua ({categoryCounts.semua})
           </button>
-          {PROMPT_PRESET_CATEGORIES.map((cat) => {
+          {visibleCategories.map((cat) => {
             const active = activeCategory === cat.id;
             const Icon = cat.icon;
             return (
@@ -255,7 +339,7 @@ export function PromptPresetPanel({
               </span>
             </button>
 
-            {PROMPT_PRESET_CATEGORIES.map((cat) => {
+            {visibleCategories.map((cat) => {
               const active = activeCategory === cat.id;
               const Icon = cat.icon;
               return (
@@ -290,9 +374,124 @@ export function PromptPresetPanel({
             })}
           </aside>
 
-          {/* Area Kanan: Pratinjau atau Grid Kartu */}
+          {/* Area Kanan: Pilihan Pemakaian / Pratinjau / Grid Kartu */}
           <div className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
-            {previewPreset ? (
+            {pendingPreset ? (
+              <div className="mx-auto flex h-full max-w-xl flex-col gap-4">
+                <button
+                  type="button"
+                  onClick={resetPendingPreset}
+                  disabled={isEnhancing}
+                  className="inline-flex self-start items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>Kembali ke Daftar</span>
+                </button>
+
+                <div className="rounded-2xl border border-indigo-200 bg-indigo-50 p-4 dark:border-indigo-800 dark:bg-indigo-950/50">
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+                      <pendingPreset.icon className="h-5 w-5" />
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-[14.5px] font-semibold text-slate-900 dark:text-white">
+                        {pendingPreset.label}
+                      </h3>
+                      <p className="mt-0.5 text-[12px] text-slate-600 dark:text-slate-300">
+                        Pilih cara menggunakan preset ini.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {insertStep === 'choice' ? (
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      onClick={handleUseDirect}
+                      className="w-full rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-left transition-colors hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/50"
+                    >
+                      <span className="block text-[13px] font-semibold text-emerald-700 dark:text-emerald-200">
+                        Gunakan Langsung
+                      </span>
+                      <span className="mt-0.5 block text-[11.5px] text-emerald-600/80 dark:text-emerald-300/80">
+                        Masukkan preset apa adanya ke kotak chat utama.
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInsertStep('input')}
+                      className="w-full rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-left transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50"
+                    >
+                      <span className="block text-[13px] font-semibold text-indigo-700 dark:text-indigo-200">
+                        Sisipkan dengan Tambahan Perintah
+                      </span>
+                      <span className="mt-0.5 block text-[11.5px] text-indigo-600/80 dark:text-indigo-300/80">
+                        Tambahkan fokus spesifik (mis. audit khusus menu XXX), lalu di-enhance otomatis.
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex min-h-0 flex-1 flex-col gap-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="preset-extra-command"
+                        className="block text-[12.5px] font-semibold text-slate-800 dark:text-slate-100"
+                      >
+                        Perintah Tambahan
+                      </label>
+                      <textarea
+                        id="preset-extra-command"
+                        rows={4}
+                        value={extraCommand}
+                        onChange={(e) => setExtraCommand(e.target.value)}
+                        disabled={isEnhancing}
+                        placeholder="Contoh: fokus hanya pada bagian menu transaksi, cari kebocoran state dan race condition..."
+                        className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      <p className="text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        Preset + perintah tambahan akan digabung dan di-enhance di belakang layar sebelum masuk kotak chat.
+                      </p>
+                    </div>
+
+                    {enhanceError && (
+                      <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[12px] text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
+                        {enhanceError}
+                      </p>
+                    )}
+
+                    <div className="mt-auto flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setInsertStep('choice')}
+                        disabled={isEnhancing}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        Kembali
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmInsert()}
+                        disabled={isEnhancing}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-[12px] font-semibold text-white transition-colors hover:bg-indigo-700 disabled:opacity-60 dark:hover:bg-indigo-500"
+                      >
+                        {isEnhancing ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Meng-enhance...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Wand2 className="h-3.5 w-3.5" />
+                            <span>Sisipkan &amp; Enhance</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : previewPreset ? (
               <div className="flex h-full flex-col gap-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <button
@@ -309,11 +508,7 @@ export function PromptPresetPanel({
                     onClick={() => handleChoosePreset(previewPreset)}
                     className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-indigo-700 dark:hover:bg-indigo-500"
                   >
-                    <span>
-                      {usePrdOnPreset && isPrdPreset(previewPreset)
-                        ? 'Gunakan & Buka PRD'
-                        : 'Gunakan Preset Ini'}
-                    </span>
+                    <span>Gunakan Preset Ini</span>
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -333,12 +528,6 @@ export function PromptPresetPanel({
                         </p>
                       </div>
                     </div>
-                    {isPrdPreset(previewPreset) && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                        <FileText className="h-3 w-3" />
-                        Mendukung PRD
-                      </span>
-                    )}
                   </div>
                 </div>
 
@@ -376,7 +565,7 @@ export function PromptPresetPanel({
                       Tidak ada preset yang cocok dengan &ldquo;{searchQuery.trim()}&rdquo;
                     </p>
                     <p className="mt-1 text-[12px] text-slate-500 dark:text-slate-400">
-                      Coba kata kunci lain seperti APK, web, database, keamanan, atau dokumentasi.
+                      Coba kata kunci lain seperti API, database, keamanan, atau dokumentasi.
                     </p>
                     <button
                       type="button"
@@ -392,7 +581,6 @@ export function PromptPresetPanel({
                 ) : (
                   <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
                     {visiblePresets.map((preset) => {
-                      const supportsPrd = isPrdPreset(preset);
                       const Icon = preset.icon;
                       return (
                         <div
@@ -408,12 +596,6 @@ export function PromptPresetPanel({
                               <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 transition-colors group-hover:bg-indigo-600 group-hover:text-white dark:bg-indigo-950 dark:text-indigo-400 dark:group-hover:bg-indigo-500 dark:group-hover:text-white">
                                 <Icon className="h-4.5 w-4.5" />
                               </span>
-                              {supportsPrd && (
-                                <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                                  <FileText className="h-2.5 w-2.5" />
-                                  PRD
-                                </span>
-                              )}
                             </div>
                             <h4 className="text-[13.5px] font-semibold leading-snug text-slate-900 group-hover:text-indigo-700 dark:text-white dark:group-hover:text-indigo-200">
                               {preset.label}
@@ -453,17 +635,11 @@ export function PromptPresetPanel({
 
         {/* Footer */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 text-[12px] text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-          <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-700 dark:text-slate-300">
-            <input
-              type="checkbox"
-              checked={usePrdOnPreset}
-              onChange={(e) => onToggleUsePrd(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 accent-indigo-600"
-            />
-            <span>Gunakan modal PRD saat memilih preset Build</span>
-          </label>
+          <span className="font-medium text-slate-700 dark:text-slate-300">
+            Preset berisi aturan &amp; standar — isi tugas Anda sendiri di kotak chat
+          </span>
           <span className="text-[11.5px] text-slate-400 dark:text-slate-500">
-            Menampilkan {visiblePresets.length} dari {PROMPT_PRESETS.length} preset · Sunting [ ... ] sebelum kirim
+            Menampilkan {visiblePresets.length} dari {nonBuildPresets.length} preset · Sunting [ ... ] sebelum kirim
           </span>
         </div>
       </div>

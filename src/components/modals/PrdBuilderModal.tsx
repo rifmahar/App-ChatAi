@@ -25,6 +25,11 @@ import {
   type PromptPreset,
 } from '../../data/promptPresets';
 import {
+  buildBuildContextSummary,
+  isBuildCategory,
+  type BuildContext,
+} from '../../data/buildCategories';
+import {
   findPrdFile,
   generatePrdDocument,
   PRD_PATH,
@@ -78,6 +83,10 @@ export interface PrdBuilderModalProps {
   preset: PromptPreset | null;
   initialTitle?: string;
   initialPrompt?: string;
+  /** Tugas yang sudah diketik user di kotak chat — prefill kolom "Tugas Anda" */
+  initialTask?: string;
+  /** Konteks build dari menu Build (APK/Web) — mengaktifkan mode "Add New PRD" */
+  buildContext?: BuildContext | null;
   onSkipToPrompt: (prompt: string) => void;
   onSavePrd: (opts: SavePrdPayload) => void;
 }
@@ -90,12 +99,16 @@ export function PrdBuilderModal({
   preset,
   initialTitle = '',
   initialPrompt = '',
+  initialTask = '',
+  buildContext = null,
   onSkipToPrompt,
   onSavePrd,
 }: PrdBuilderModalProps): ReactElement | null {
-  const [step, setStep] = useState<'choice' | 'input' | 'preview' | 'direct'>('input');
+  const [step, setStep] = useState<'choice' | 'idea' | 'input' | 'preview' | 'direct'>('input');
   const [title, setTitle] = useState('');
   const [buildPrompt, setBuildPrompt] = useState('');
+  // Mode "Add New PRD": ide produk ditulis user dengan kata-kata sendiri.
+  const [productIdea, setProductIdea] = useState('');
   const [directStack, setDirectStack] = useState('');
   const [directTask, setDirectTask] = useState('');
   const [directEnhanced, setDirectEnhanced] = useState('');
@@ -112,12 +125,8 @@ export function PrdBuilderModal({
   const categoryLabel = preset
     ? PROMPT_PRESET_CATEGORIES.find((c) => c.id === preset.category)?.label
     : undefined;
-  // Alur pilihan (Langsung vs PRD) hanya untuk preset kategori Build.
-  const isBuildPreset =
-    !!preset &&
-    (PROMPT_PRESET_CATEGORIES.find((c) => c.id === preset.category)?.label ?? '')
-      .toLowerCase()
-      .startsWith('build');
+  // Alur pilihan (Langsung vs PRD) hanya untuk preset kategori Build (APK/Web).
+  const isBuildPreset = !!preset && isBuildCategory(preset.category);
   const stackMeta = preset ? STACK_SUGGESTIONS[preset.category] : undefined;
 
   useEffect(() => {
@@ -132,23 +141,29 @@ export function PrdBuilderModal({
       initialTitle.trim() || preset?.label || '';
     const defaultPrompt = preset?.prompt || initialPrompt || '';
 
-    setStep(isBuildPreset ? 'choice' : 'input');
+    // Konteks build → mode "Add New PRD"; preset build lama → layar pilihan; sisanya → form biasa.
+    setStep(isBuildPreset ? 'choice' : buildContext ? 'idea' : 'input');
     setTitle(defaultTitle);
-    setBuildPrompt(defaultPrompt);
+    // Pada mode idea, buildPrompt menyimpan ringkasan konteks build (tampil abu-abu).
+    setBuildPrompt(
+      buildContext ? buildBuildContextSummary(buildContext) : defaultPrompt
+    );
     setGeneratedMarkdown('');
     setUsedAi(false);
     setPinToMemory(true);
     setIsProcessing(false);
     setErrorMsg('');
     setDirectStack('');
-    setDirectTask('');
+    // Prefill tugas dari kotak chat agar user tidak mengetik dua kali.
+    setDirectTask(initialTask.trim());
+    setProductIdea(initialTask.trim());
     setDirectEnhanced('');
     setIsEnhancing(false);
 
     window.setTimeout(() => {
       titleInputRef.current?.focus();
     }, 30);
-  }, [open, preset, initialTitle, initialPrompt]);
+  }, [open, preset, initialTitle, initialPrompt, initialTask, buildContext]);
 
   useEffect(() => {
     return () => {
@@ -170,7 +185,11 @@ export function PrdBuilderModal({
 
   const handleProcessPrd = async (): Promise<void> => {
     const cleanTitle = title.trim();
-    const cleanPrompt = buildPrompt.trim();
+    // Mode idea: ide produk user digabung dengan ringkasan konteks build.
+    const ideaText = step === 'idea' ? productIdea.trim() : '';
+    const cleanPrompt = ideaText
+      ? [ideaText, buildPrompt.trim()].filter(Boolean).join('\n\n')
+      : buildPrompt.trim();
 
     if (!cleanTitle) {
       setErrorMsg('Isi Judul PRD terlebih dahulu agar dokumen lebih terarah.');
@@ -178,7 +197,11 @@ export function PrdBuilderModal({
       return;
     }
     if (!cleanPrompt) {
-      setErrorMsg('Isi Prompt Build terlebih dahulu sebelum memproses PRD.');
+      setErrorMsg(
+        step === 'idea'
+          ? 'Isi Product Idea terlebih dahulu sebelum memproses PRD.'
+          : 'Isi Prompt Build terlebih dahulu sebelum memproses PRD.'
+      );
       return;
     }
 
@@ -213,7 +236,8 @@ export function PrdBuilderModal({
   };
 
   // Alur "Gunakan Preset Langsung": tugas user + pilihan stack digabung dengan
-  // preset (di belakang layer) oleh prompt enhancer menjadi prompt siap kirim.    const handleDirectEnhance = async (): Promise<void> => {
+  // preset (di belakang layer) oleh prompt enhancer menjadi prompt siap kirim.
+  const handleDirectEnhance = async (): Promise<void> => {
       const task = directTask.trim();
       if (!task) {
         setErrorMsg('Isi tugas aplikasi Anda terlebih dahulu sebelum meng-enhance prompt.');
@@ -288,11 +312,13 @@ export function PrdBuilderModal({
                 <h3 className="truncate text-[15px] font-semibold text-slate-900 dark:text-white">
                   {step === 'choice'
                     ? 'Preset Build'
-                    : step === 'direct'
-                      ? 'Gunakan Preset Langsung'
-                      : step === 'input'
-                        ? 'Gunakan PRD'
-                        : `Pratinjau ${PRD_PATH}`}
+                    : step === 'idea'
+                      ? 'Add New PRD'
+                      : step === 'direct'
+                        ? 'Gunakan Preset Langsung'
+                        : step === 'input'
+                          ? 'Gunakan PRD'
+                          : `Pratinjau ${PRD_PATH}`}
                 </h3>
                 {preset && (
                   <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
@@ -302,9 +328,15 @@ export function PrdBuilderModal({
                 )}
               </div>
               <p className="truncate text-[12px] text-slate-500 dark:text-slate-400">
-                {step === 'input'
-                  ? `Susun ${PRD_PATH} sebagai panduan resmi AI sebelum mulai build.`
-                  : 'Tinjau atau sunting isi PRD sebelum disimpan ke workspace.'}
+                {step === 'choice'
+                  ? 'Pilih cara menggunakan preset build ini.'
+                  : step === 'idea'
+                    ? 'Tuliskan ide produk Anda — konteks build otomatis digabung saat PRD dibuat.'
+                    : step === 'direct'
+                    ? 'Tugas + pilihan framework + preset akan di-enhance menjadi prompt siap kirim.'
+                    : step === 'input'
+                      ? `Susun ${PRD_PATH} sebagai panduan resmi AI sebelum mulai build.`
+                      : 'Tinjau atau sunting isi PRD sebelum disimpan ke workspace.'}
               </p>
             </div>
           </div>
@@ -320,7 +352,7 @@ export function PrdBuilderModal({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {existingPrd && step === 'input' && (
+          {existingPrd && (step === 'input' || step === 'idea') && (
             <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-[12px] leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
               File <span className="font-mono font-semibold">{existingPrd.path}</span> sudah ada
               di workspace. Menyimpan hasil baru akan memperbarui{' '}
@@ -345,7 +377,7 @@ export function PrdBuilderModal({
                 className="w-full rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-left transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50"
               >
                 <span className="block text-[13px] font-semibold text-indigo-700 dark:text-indigo-200">
-                  Gunakan Preset Langsung
+                  Susun Prompt Cepat
                 </span>
                 <span className="mt-0.5 block text-[11.5px] text-indigo-600/80 dark:text-indigo-300/80">
                   Isi tugas + pilih saran framework, lalu enhance menjadi prompt siap kirim.
@@ -361,6 +393,22 @@ export function PrdBuilderModal({
                 </span>
                 <span className="mt-0.5 block text-[11.5px] text-emerald-600/80 dark:text-emerald-300/80">
                   Susun {PRD_PATH} lengkap sebagai panduan resmi AI sebelum build.
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!preset) return;
+                  handleClose();
+                  onSkipToPrompt(preset.prompt);
+                }}
+                className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-left transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+              >
+                <span className="block text-[13px] font-semibold text-slate-700 dark:text-slate-200">
+                  Masukkan Preset Apa Adanya
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-slate-500 dark:text-slate-400">
+                  Tanpa diproses — preset langsung masuk kotak chat untuk Anda sunting sendiri.
                 </span>
               </button>
             </div>
@@ -433,7 +481,10 @@ export function PrdBuilderModal({
                   value={directTask}
                   onChange={(e) => setDirectTask(e.target.value)}
                   disabled={isEnhancing}
-                  placeholder="Contoh: saya akan membuat aplikasi kasir offline dengan laporan harian..."
+                  placeholder={
+                    preset?.description ||
+                    'Contoh: saya akan membuat aplikasi kasir offline dengan laporan harian...'
+                  }
                   className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
@@ -456,6 +507,58 @@ export function PrdBuilderModal({
                 </div>
               )}
             </div>
+          ) : step === 'idea' ? (
+            <>
+              <div className="rounded-xl border border-slate-200 bg-slate-100/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/40">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  Konteks build terpilih — otomatis digabung saat PRD dibuat
+                </span>
+                <pre className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  {buildPrompt}
+                </pre>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="prd-idea-title-input"
+                  className="block text-[12.5px] font-semibold text-slate-800 dark:text-slate-100"
+                >
+                  Judul PRD
+                </label>
+                <input
+                  id="prd-idea-title-input"
+                  ref={titleInputRef}
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  disabled={isProcessing}
+                  placeholder="Contoh: Aplikasi Kasir UMKM Android / Dashboard Inventory Web"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13.5px] text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="prd-product-idea"
+                  className="block text-[13px] font-semibold text-slate-800 dark:text-slate-100"
+                >
+                  Product Idea
+                </label>
+                <textarea
+                  id="prd-product-idea"
+                  rows={6}
+                  value={productIdea}
+                  onChange={(e) => setProductIdea(e.target.value)}
+                  disabled={isProcessing}
+                  placeholder="Aplikasi kasir offline untuk UMKM dengan laporan harian..."
+                  className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13.5px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <p className="text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  Describe your product idea in detail. What problem does it solve? Who is it
+                  for? What are the main features?
+                </p>
+              </div>
+            </>
           ) : step === 'input' ? (
             <>
               <div className="space-y-1.5">
@@ -613,6 +716,49 @@ export function PrdBuilderModal({
                 </button>
               </div>
             </>
+          ) : step === 'idea' ? (
+            <>
+              <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                Product Idea + konteks build akan diproses menjadi {PRD_PATH}.
+              </span>
+              <div className="flex items-center gap-2">
+                {isProcessing ? (
+                  <button
+                    type="button"
+                    onClick={() => abortRef.current?.abort()}
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-[12px] font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200"
+                  >
+                    Batalkan
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleClose}
+                    className="rounded-lg px-3 py-2 text-[12px] font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Tutup
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleProcessPrd()}
+                  disabled={isProcessing}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-[12.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-60 dark:hover:bg-indigo-500"
+                >
+                  {isProcessing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Memproses PRD...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Proses PRD</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </>
           ) : step === 'input' ? (
             <>
               <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
@@ -661,7 +807,7 @@ export function PrdBuilderModal({
             <>
               <button
                 type="button"
-                onClick={() => setStep('input')}
+                onClick={() => setStep(buildContext ? 'idea' : 'input')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />

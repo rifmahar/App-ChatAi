@@ -9,12 +9,12 @@ import {
   Cloud,
   Code2,
   FileDiff,
-  FileText,
   FolderTree,
   KeyRound,
   Loader2,
   Paperclip,
   Play,
+  Rocket,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
@@ -26,7 +26,13 @@ import {
 import { PromptPresetPanel } from './PromptPresetPanel';
 import { ReasoningActivityCard } from './chat/ReasoningActivityCard';
 import { PrdBuilderModal, type SavePrdPayload } from './modals/PrdBuilderModal';
-import { isPrdPreset, PROMPT_PRESETS, PROMPT_PRESET_CATEGORIES } from '../data/promptPresets';
+import { BuildModal } from './modals/BuildModal';
+import { PROMPT_PRESETS, PROMPT_PRESET_CATEGORIES } from '../data/promptPresets';
+import {
+  isBuildCategory,
+  FEATURE_SUGGESTIONS,
+  type BuildContext,
+} from '../data/buildCategories';
 import type { PromptPreset } from '../data/promptPresets';
 import type {
   ChatMessage,
@@ -96,9 +102,14 @@ export function ChatPanel(props: ChatPanelProps) {
   const reasoningPreRef = useRef<HTMLPreElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [presetPanelOpen, setPresetPanelOpen] = useState(false);
-  const [usePrdOnPreset, setUsePrdOnPreset] = useState(true);
+  const [buildModalOpen, setBuildModalOpen] = useState(false);
   const [prdModalOpen, setPrdModalOpen] = useState(false);
   const [prdPreset, setPrdPreset] = useState<PromptPreset | null>(null);
+  // Konteks build aktif (dari menu Build) — dipakai mode "Add New PRD".
+  const [buildContext, setBuildContext] = useState<BuildContext | null>(null);
+  // Mode "Tulis Ide di Chat": chip saran fitur aktif di bawah textarea.
+  const [showBuildSuggestions, setShowBuildSuggestions] = useState(false);
+  const [usedSuggestionIds, setUsedSuggestionIds] = useState<string[]>([]);
   const [expandedPayloadId, setExpandedPayloadId] = useState<string | null>(null);
   const [expandedReasoningId, setExpandedReasoningId] = useState<string | null>(null);
   const [collapsedStreamingReasoningId, setCollapsedStreamingReasoningId] = useState<string | null>(null);
@@ -108,25 +119,51 @@ export function ChatPanel(props: ChatPanelProps) {
   const [isEnhancing, setIsEnhancing] = useState(false);
   const enhanceAbortRef = useRef<AbortController | null>(null);
 
-  const featuredPresets = useMemo(
-    () => PROMPT_PRESETS.filter((p) => FEATURED_PRESET_IDS.includes(p.id)),
+  // Preset panel khusus preset non-build; kategori Build (APK/Web) lewat BuildModal.
+  const nonBuildPresets = useMemo(
+    () => PROMPT_PRESETS.filter((p) => !isBuildCategory(p.category)),
     []
   );
 
-  const handleSelectPreset = (preset: PromptPreset): void => {
-    if (usePrdOnPreset && isPrdPreset(preset)) {
-      setPrdPreset(preset);
-      setPrdModalOpen(true);
-      return;
-    }
-    props.onInputChange(preset.prompt);
+  const featuredPresets = useMemo(
+    () => nonBuildPresets.filter((p) => FEATURED_PRESET_IDS.includes(p.id)),
+    [nonBuildPresets]
+  );
+
+  // finalPrompt berisi hasil enhance (alur sisipkan); tanpa itu pakai preset apa adanya.
+  const handleSelectPreset = (preset: PromptPreset, finalPrompt?: string): void => {
+    props.onInputChange(finalPrompt?.trim() || preset.prompt);
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const handleOpenManualPrd = (): void => {
-    setPresetPanelOpen(false);
+  // "Next — Tulis Ide di Chat": konteks build disisipkan, user mengetik ide
+  // sendiri di kotak chat (dibantu chip saran) lalu menekan Enhance.
+  const handleBuildContinueToChat = (summary: string): void => {
+    props.onInputChange(summary);
+    setShowBuildSuggestions(true);
+    setUsedSuggestionIds([]);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  // "Lanjut ke PRD": buka PrdBuilderModal mode "Add New PRD" dengan konteks build.
+  const handleBuildContinueToPrd = (ctx: BuildContext): void => {
+    setBuildContext(ctx);
     setPrdPreset(null);
     setPrdModalOpen(true);
+  };
+
+  // Pintu "PRD.md — Next Project" dari BuildModal: tanpa konteks build.
+  const handleOpenStandalonePrd = (): void => {
+    setBuildContext(null);
+    setPrdPreset(null);
+    setPrdModalOpen(true);
+  };
+
+  const handleAppendSuggestion = (id: string, sentence: string): void => {
+    const base = props.inputValue.trim();
+    props.onInputChange(base ? `${base}\n${sentence}` : sentence);
+    setUsedSuggestionIds((prev) => [...prev, id]);
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   useEffect(() => {
@@ -182,6 +219,9 @@ export function ChatPanel(props: ChatPanelProps) {
       if (enhanced) {
         props.onInputChange(enhanced);
       }
+    } catch {
+      // Enhancer sudah punya fallback lokal; jika tetap gagal, biarkan teks
+      // user apa adanya — jangan sampai unhandled rejection memutus UI.
     } finally {
       setIsEnhancing(false);
       enhanceAbortRef.current = null;
@@ -314,7 +354,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   onClick={() => setPresetPanelOpen(true)}
                   className="inline-flex items-center gap-1 text-[11.5px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline dark:text-indigo-400 dark:hover:text-indigo-300"
                 >
-                  <span>Buka Semua Preset ({PROMPT_PRESETS.length} template)</span>
+                  <span>Buka Semua Preset ({nonBuildPresets.length} template)</span>
                   <span aria-hidden="true">&rarr;</span>
                 </button>
               </div>
@@ -322,7 +362,6 @@ export function ChatPanel(props: ChatPanelProps) {
               <div className="grid gap-3 sm:grid-cols-3">
                 {featuredPresets.map((item) => {
                   const Icon = item.icon;
-                  const supportsPrd = isPrdPreset(item);
                   const categoryBadge =
                     PROMPT_PRESET_CATEGORIES.find((c) => c.id === item.category)?.label ||
                     'Preset';
@@ -338,17 +377,8 @@ export function ChatPanel(props: ChatPanelProps) {
                           <Icon className="h-4 w-4" />
                         </div>
                         <div className="flex items-center gap-1">
-                          {supportsPrd && (
-                            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                              PRD
-                            </span>
-                          )}
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
-                              supportsPrd
-                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                            }`}
+                            className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-indigo-700 uppercase dark:bg-indigo-950/60 dark:text-indigo-300"
                           >
                             {categoryBadge}
                           </span>
@@ -918,6 +948,33 @@ export function ChatPanel(props: ChatPanelProps) {
               className="max-h-44 min-h-[44px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
 
+            {/* Chip saran fitur — aktif saat mode "Tulis Ide di Chat" dari menu Build */}
+            {showBuildSuggestions && !props.isStreaming && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                  Saran fitur:
+                </span>
+                {FEATURE_SUGGESTIONS.filter((s) => !usedSuggestionIds.includes(s.id)).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => handleAppendSuggestion(s.id, s.sentence)}
+                    className="rounded-lg border border-dashed border-indigo-300 bg-indigo-50/60 px-2.5 py-1 text-[11.5px] font-medium text-indigo-700 transition-colors hover:border-indigo-500 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setShowBuildSuggestions(false)}
+                  title="Sembunyikan saran fitur"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
             <div className="mt-1.5 flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1 text-[12px] text-slate-500 dark:text-slate-400">
                 <button
@@ -944,13 +1001,14 @@ export function ChatPanel(props: ChatPanelProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={handleOpenManualPrd}
-                  title="Susun atau perbarui docs/PRD.md dari prompt Anda sebagai panduan build AI"
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-indigo-700 transition-colors hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
+                  onClick={() => setBuildModalOpen(true)}
+                  title="Build APK/Web — pilih Frontend Stack & Design Skill, lalu tulis ide build Anda sendiri"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-rose-700 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
                 >
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>PRD</span>
+                  <Rocket className="h-3.5 w-3.5" />
+                  <span>Build</span>
                 </button>
+
                 {sandboxEnabled && props.totalWorkspaceFiles > 0 && (
                   <button
                     type="button"
@@ -1037,13 +1095,20 @@ export function ChatPanel(props: ChatPanelProps) {
             <PromptPresetPanel
               open={presetPanelOpen}
               onClose={() => setPresetPanelOpen(false)}
+              config={props.config}
               onSelectPreset={handleSelectPreset}
-              usePrdOnPreset={usePrdOnPreset}
-              onToggleUsePrd={setUsePrdOnPreset}
             />
           </div>
         </div>
       </div>
+
+      <BuildModal
+        open={buildModalOpen}
+        onClose={() => setBuildModalOpen(false)}
+        onContinueToChat={handleBuildContinueToChat}
+        onContinueToPrd={handleBuildContinueToPrd}
+        onOpenStandalonePrd={handleOpenStandalonePrd}
+      />
 
       <PrdBuilderModal
         open={prdModalOpen}
@@ -1052,6 +1117,8 @@ export function ChatPanel(props: ChatPanelProps) {
         workspaceFiles={props.workspaceFiles}
         preset={prdPreset}
         initialPrompt={prdPreset ? prdPreset.prompt : props.inputValue}
+        initialTask={props.inputValue}
+        buildContext={buildContext}
         onSkipToPrompt={(prompt) => {
           props.onInputChange(prompt);
           requestAnimationFrame(() => textareaRef.current?.focus());
