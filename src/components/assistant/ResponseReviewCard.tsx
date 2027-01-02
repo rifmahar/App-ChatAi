@@ -25,6 +25,8 @@ interface ResponseReviewCardProps {
   isStreaming: boolean;
   /** Mode penuh (progres & poin inti selalu terlihat) vs ringkas. */
   expanded: boolean;
+  /** Progres AKTUAL antrean (0-100) dari panel — menggantikan estimasi hardcoded mode lokal. */
+  actualProgressPct?: number;
   onApprovePendingAction?: (prompt: string, targetFiles: string[]) => void;
 }
 
@@ -34,6 +36,7 @@ export function ResponseReviewCard({
   latestDigest,
   isStreaming,
   expanded,
+  actualProgressPct,
   onApprovePendingAction,
 }: ResponseReviewCardProps) {
   const [showDigestPoints, setShowDigestPoints] = useState(false);
@@ -48,6 +51,12 @@ export function ResponseReviewCard({
     responseReview.originalChars > 0
       ? Math.round((1 - responseReview.digestChars / responseReview.originalChars) * 100)
       : 0;
+  // Mode lokal: pakai progres AKTUAL antrean, bukan estimasi hardcoded (60/25/40)
+  // dari assistantDigest — agar persentase tidak "mentok" di angka tebakan.
+  const progressPct =
+    responseReview && responseReview.mode === 'local' && typeof actualProgressPct === 'number'
+      ? actualProgressPct
+      : (responseReview?.planProgressPct ?? 0);
   const shortModelLabel = assistantAi.effectiveModel
     ? assistantAi.effectiveModel.split('/').pop() || assistantAi.effectiveModel
     : 'Belum dipilih';
@@ -196,20 +205,20 @@ export function ResponseReviewCard({
                   Progres dari rencana kerja
                 </span>
                 <span className="font-mono font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
-                  {responseReview.planProgressPct}%
+                  {progressPct}%
                 </span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                <div
-                  className={`h-full transition-all ${
-                    responseReview.alignmentStatus === 'hallucinating'
-                      ? 'bg-rose-500'
-                      : responseReview.planProgressPct >= 90
-                      ? 'bg-emerald-500'
-                      : 'bg-indigo-600'
-                  }`}
-                  style={{ width: `${responseReview.planProgressPct}%` }}
-                />
+                    <div
+                      className={`h-full transition-all ${
+                        responseReview.alignmentStatus === 'hallucinating'
+                          ? 'bg-rose-500'
+                          : progressPct >= 90
+                          ? 'bg-emerald-500'
+                          : 'bg-indigo-600'
+                      }`}
+                      style={{ width: `${progressPct}%` }}
+                    />
               </div>
               {responseReview.planProgressNote && (
                 <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">

@@ -12,6 +12,8 @@ import {
   Archive,
   BarChart3,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   Lightbulb,
   Loader2,
@@ -88,6 +90,8 @@ export function ChangesAssistantPanel({
   const [showQuickSettings, setShowQuickSettings] = useState(false);
   const [filter, setFilter] = useState<ChangeFilter>('active');
   const [archiveOpen, setArchiveOpen] = useState(false);
+  // COLLAPSE DAFTAR BAWAH: sembunyikan/tampilkan daftar perubahan + tombol batch.
+  const [listCollapsed, setListCollapsed] = useState(false);
   // NAVIGASI KEYBOARD (B.9): indeks kartu yang sedang terfokus di daftar aktif.
   const [focusedIdx, setFocusedIdx] = useState(0);
 
@@ -191,6 +195,11 @@ export function ChangesAssistantPanel({
     [activeItems.length, summary.pendingItems.length, summary.items]
   );
 
+  // Progres AKTUAL antrean (dihitung dari status item, bukan estimasi AI/basi) —
+  // dipakai badge header & kartu review agar persentase selalu mencerminkan kenyataan.
+  const actualProgressPct =
+    summary.total > 0 ? Math.round((summary.appliedItems.length / summary.total) * 100) : 0;
+
   // Persentase pemakaian budget token sesi (untuk meter di header).
   const budgetPct = Math.min(
     100,
@@ -245,7 +254,7 @@ export function ChangesAssistantPanel({
           statistik, budget, laporan review, ide saran, tanya asisten, analisa jawaban —
           bisa melebihi tinggi layar. Tanpa ini, bagian bawah header TERPOTONG mentok. */}
       <div
-        className={`${SCROLLBAR_CLS} max-h-[58%] shrink-0 space-y-2.5 overflow-y-auto border-b border-slate-200 bg-white px-3 pb-3.5 pt-3 dark:border-slate-800 dark:bg-slate-900`}
+        className={`${SCROLLBAR_CLS} ${listCollapsed ? 'max-h-full' : 'max-h-[72%]'} shrink-0 space-y-2.5 overflow-y-auto border-b border-slate-200 bg-white px-3 pb-3.5 pt-3 dark:border-slate-800 dark:bg-slate-900`}
       >
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5">
@@ -388,9 +397,9 @@ export function ChangesAssistantPanel({
                 Laporan Review AI
               </span>
               <div className="flex items-center gap-1">
-                {advice.planProgressPct > 0 && (
+                {actualProgressPct > 0 && (
                   <span className="font-mono text-[10px] font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
-                    {advice.planProgressPct}%
+                    {actualProgressPct}%
                   </span>
                 )}
                 <button
@@ -411,7 +420,9 @@ export function ChangesAssistantPanel({
                 <strong>Dampak:</strong> {advice.impactSummary}
               </p>
             )}
-            {advice.nextReason && (
+            {/* Teks nextReason bisa berupa fallback statis saat parse JSON gagal —
+                jangan tampilkan "Langkah berikutnya" jika sudah tidak ada yang perlu dikerjakan. */}
+            {advice.nextReason && (summary.pendingItems.length > 0 || summary.failedItems.length > 0) && (
               <p className="rounded-md border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] leading-snug text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200">
                 <strong>Langkah berikutnya:</strong> {advice.nextReason}
               </p>
@@ -542,6 +553,7 @@ export function ChangesAssistantPanel({
           latestDigest={assistantAi.latestDigest}
           isStreaming={isStreaming}
           expanded={summary.pendingItems.length === 0}
+          actualProgressPct={actualProgressPct}
           onApprovePendingAction={onApprovePendingAction}
         />
       </div>
@@ -571,6 +583,15 @@ export function ChangesAssistantPanel({
         </div>
         <button
           type="button"
+          onClick={() => setListCollapsed((v) => !v)}
+          title={listCollapsed ? 'Tampilkan daftar perubahan' : 'Sembunyikan daftar perubahan'}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          {listCollapsed ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
+          {listCollapsed ? 'Tampilkan' : 'Sembunyikan'}
+        </button>
+        <button
+          type="button"
           onClick={handleExportReviewMarkdown}
           disabled={!advice}
           title={advice ? 'Unduh laporan review sebagai Markdown' : 'Jalankan review AI terlebih dahulu'}
@@ -593,7 +614,7 @@ export function ChangesAssistantPanel({
       </div>
 
       {/* Tombol batch */}
-      {summary.pendingItems.length > 0 && (
+      {summary.pendingItems.length > 0 && !listCollapsed && (
         <div className="flex flex-wrap items-center justify-end gap-1.5 px-3 pt-2">
           {summary.pendingItems.length > 1 &&
             safeApprovedPendingItems.length !== summary.pendingItems.length &&
@@ -628,8 +649,8 @@ export function ChangesAssistantPanel({
       )}
 
       <div
-        className={`${SCROLLBAR_CLS} min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-4 pt-2.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-indigo-400`}
-        tabIndex={0}
+        className={`${SCROLLBAR_CLS} ${listCollapsed ? 'hidden' : 'min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-4 pt-2.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-indigo-400'}`}
+        tabIndex={listCollapsed ? -1 : 0}
         role="list"
         aria-label="Daftar perubahan — J/K navigasi, A setujui, R tolak, D diff"
         onKeyDown={handleListKeyDown}

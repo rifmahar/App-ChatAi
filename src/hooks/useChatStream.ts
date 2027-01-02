@@ -53,6 +53,12 @@ const SANDBOX_LIMIT_NOTICE =
   'Model masih mencoba membaca file tambahan setelah batas putaran Sandbox tercapai. Persempit pencarian ke folder/file terkait atau naikkan batas Context Window di Pengaturan, lalu kirim ulang.';
 
 /**
+ * RESUME OTOMATIS: jumlah maksimum percobaan lanjutan saat koneksi putus di
+ * tengah stream (StreamPartialError). 0 berarti tanpa resume otomatis.
+ */
+const MAX_STREAM_RESUME_ATTEMPTS = 2;
+
+/**
  * Bersihkan tag alat internal Sandbox dari konten yang ditampilkan ke UI. Dipakai di
  * jalur sukses MAUPUN jalur abort/error agar tag internal tidak pernah bocor.
  * Jika setelah dibersihkan konten menjadi kosong padahal semula ada tag alat,
@@ -141,6 +147,135 @@ export function useChatStream({
     return { cleanContent, newlySavedNotes };
   };
 
+  // THROTTLE STREAMING: buffer delta chunk lalu flush maksimal sekali per 80ms.
+  // Tanpa ini, setiap chunk jaringan memicu setMessages -> re-render seluruh
+  // daftar pesan (termasuk re-parse markdown) puluhan kali per detik.
+  const streamBufferRef = useRef({ assistantId: '', content: '', reasoning: '' });
+  const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushStreamBuffer = useCallback((): void => {
+    if (streamFlushTimerRef.current !== null) {
+      clearTimeout(streamFlushTimerRef.current);
+      streamFlushTimerRef.current = null;
+    }
+    const buf = streamBufferRef.current;
+    if (!buf.assistantId || (!buf.content && !buf.reasoning)) return;
+    const { assistantId, content, reasoning } = buf;
+    streamBufferRef.current = { assistantId: '', content: '', reasoning: '' };
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === assistantId
+          ? {
+              ...m,
+              content: content ? m.content + content : m.content,
+              reasoningContent: reasoning
+                ? (m.reasoningContent || '') + reasoning
+                : m.reasoningContent,
+            }
+          : m
+      )
+    );
+  }, []);
+
+  const scheduleStreamFlush = useCallback(
+    (assistantId: string): void => {
+      const buf = streamBufferRef.current;
+      if (buf.assistantId && buf.assistantId !== assistantId) {
+        // Pesan baru mulai streaming — flush sisa buffer pesan sebelumnya dulu.
+        flushStreamBuffer();
+      }
+      streamBufferRef.current.assistantId = assistantId;
+      if (streamFlushTimerRef.current === null) {
+        streamFlushTimerRef.current = setTimeout(flushStreamBuffer, 80);
+      }
+    },
+    [flushStreamBuffer]
+  );
+
+  // Helper: Streaming dengan resume otomatis saat koneksi terputus (StreamPartialError).
+  // Jaminan anti-hilang & anti-duplikasi:
+  // 1. err.partialContent dari providerClient adalah konten PENUH putaran tersebut
+  //    (superset dari delta di buffer throttle) — dijadikan sumber kebenaran tunggal.
+  // 2. Buffer di-flush & konten pesan disinkronkan sebelum resume, sehingga delta
+  //    percobaan berikutnya ter-append ke konten yang sudah lengkap.
+  // 3. Sambungan antar-percobaan dijahit stitchContinuedOutput (dedup ekor), bukan
+  //    konkatenasi mentah, dan truncated dievaluasi ulang dari hasil jahitan.
+  // 4. Jika seluruh percobaan gagal, error akhir membawa gabungan seluruh percobaan
+  //    agar handleStreamCatch menampilkan hasil lengkap, bukan potongan terakhir.
+  const streamPayloadWithResume = async (
+    assistantId: string,
+    built: { payload: any; customHeaders: Record<string, string> },
+    timeoutSec: number,
+    resumeHistory: ChatMessage[],
+    resumeAttachedPaths: string[],
+    onChunk: (delta: string) => void,
+    onReasoningDelta?: (delta: string) => void
+  ): Promise<Awaited<ReturnType<typeof sendOpenRouterPayload>>> => {
+    let attempt = 0; // jumlah resume yang sudah dilakukan
+    let committedContent = ''; // konten otoritatif lintas percobaan
+    let currentBuilt = built;
+    while (true) {
+      try {
+        const result = await streamPayload(
+          assistantId,
+          currentBuilt,
+          timeoutSec,
+          onChunk,
+          onReasoningDelta
+        );
+        if (attempt === 0) return result;
+        // Putaran resume sukses: jahit konten parsial + potongan lanjutan jadi satu hasil utuh.
+        const stitched = stitchContinuedOutput(committedContent, result.content);
+        return {
+          ...result,
+          content: stitched,
+          truncated:
+            Boolean(result.truncated) ||
+            getTruncationReason(stitched, result.finishReason) !== null,
+        };
+      } catch (err) {
+        if (!(err instanceof StreamPartialError)) throw err;
+        const errPartial = err.partialContent || '';
+        if (!errPartial.trim()) throw err;
+        const mergedPartial =
+          attempt === 0 ? errPartial : stitchContinuedOutput(committedContent, errPartial);
+        if (attempt >= MAX_STREAM_RESUME_ATTEMPTS) {
+          // Resume gagal seluruhnya: lempar ulang error dengan konten gabungan
+          // agar tidak ada potongan percobaan awal yang hilang dari UI.
+          throw new StreamPartialError(err.message, {
+            partialContent: mergedPartial,
+            partialReasoning: err.partialReasoning,
+            model: err.model,
+            finishReason: err.finishReason,
+            usage: err.usage,
+          });
+        }
+        attempt++;
+        committedContent = mergedPartial;
+        // Sinkronkan UI: flush buffer throttle lalu tampilkan konten otoritatif,
+        // sehingga delta percobaan berikutnya menempel tanpa celah maupun tumpang tindih.
+        flushStreamBuffer();
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: committedContent } : m))
+        );
+        pushToast({
+          type: 'info',
+          title: 'Koneksi terputus — melanjutkan otomatis',
+          detail: `Percobaan resume ${attempt}/${MAX_STREAM_RESUME_ATTEMPTS}. Konten yang sudah diterima dipertahankan.`,
+        });
+        const resumed = buildContinuationPayload(
+          config,
+          resumeHistory,
+          committedContent,
+          files,
+          resumeAttachedPaths
+        );
+        if (resumed.error) throw err;
+        currentBuilt = resumed;
+      }
+    }
+  };
+
   // Helper: Eksekusi streaming payload ke provider
   const streamPayload = async (
     assistantId: string,
@@ -189,6 +324,9 @@ export function useChatStream({
     }
   ) => {
     const { baseContent = '', prevAppliedKeys, sandboxReadFiles, accumulatedReasoning } = opts;
+    // Flush buffer sebelum konten final ditimpa dari result.content agar tidak ada
+    // delta tertunda yang ter-append setelahnya (risiko teks duplikat).
+    flushStreamBuffer();
     const isContinuation = Boolean(baseContent);
     const finalRaw = isContinuation ? stitchContinuedOutput(baseContent, result.content) : result.content;
     const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalRaw);
@@ -270,6 +408,8 @@ export function useChatStream({
     }
   ) => {
     const { baseContent = '', continuationBuffer = '', prevAppliedKeys, isContinuation = false } = opts;
+    // Pastikan seluruh delta yang sudah diterima masuk ke pesan sebelum status akhir di-set.
+    flushStreamBuffer();
     const validWorkspacePaths = new Set(files.filter((f) => !f.deleted).map((f) => f.path));
     if (err instanceof Error && err.name === 'AbortError') {
       setMessages((prev) =>
@@ -499,25 +639,26 @@ export function useChatStream({
         }
 
         let roundReasoning = '';
-        const result = await streamPayload(
+        const result = await streamPayloadWithResume(
           assistantId,
           currentBuilt,
           timeoutSec,
+          // Riwayat resume memuat pesan user asli agar payload lanjutan tetap tahu konteks pertanyaan.
+          [...historySnapshot, userMsg],
+          workingAttached,
           (delta) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
-            );
+            // Buffer delta, bukan setMessages per chunk (lihat throttle streaming di atas).
+            streamBufferRef.current.content += delta;
+            scheduleStreamFlush(assistantId);
           },
           (delta) => {
             roundReasoning += delta;
-            const combinedReasoning = accumulatedReasoning + roundReasoning;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, reasoningContent: combinedReasoning } : m
-              )
-            );
+            streamBufferRef.current.reasoning += delta;
+            scheduleStreamFlush(assistantId);
           }
         );
+        // Segarkan tampilan dengan seluruh delta putaran ini sebelum evaluasi hasil.
+        flushStreamBuffer();
 
         // Simpan penalaran putaran ini (mendukung streaming maupun non-streaming).
         if (roundReasoning.trim()) {

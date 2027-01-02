@@ -180,7 +180,9 @@ function CodeBlockCard({ label, content, isFile }: { label: string; content: str
   );
 }
 
-export function SafeMarkdown({ content }: { content: string }) {
+// React.memo: selama string content identik (pesan lama saat streaming), hasil
+// parseBlocks tidak dihitung ulang — memangkas kerja regex O(n) per chunk.
+export const SafeMarkdown = React.memo(function SafeMarkdown({ content }: { content: string }) {
   const blocks = parseBlocks(content);
 
   return (
@@ -229,4 +231,4 @@ export function SafeMarkdown({ content }: { content: string }) {
       })}
     </div>
   );
-}
+});

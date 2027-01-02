@@ -1212,8 +1212,18 @@ export function useAssistantAi({
   useEffect(() => {
     if (!config.autoPilot || isMainStreaming || budgetExhausted) return;
     const s = changesSummary;
-    if (s.total === 0 || s.pendingItems.length > 0 || s.failedItems.length > 0) {
+    // Ide lanjutan HANYA saat pekerjaan benar-benar selesai: tidak ada pending/gagal
+    // DAN seluruh item berstatus applied (item yang ditolak user tidak dihitung selesai).
+    if (
+      s.total === 0 ||
+      s.pendingItems.length > 0 ||
+      s.failedItems.length > 0 ||
+      s.appliedItems.length !== s.total
+    ) {
       ideasDoneKeyRef.current = '';
+      // Bersihkan ide siklus sebelumnya agar kartu ide lama tidak terlihat
+      // selama tugas baru masih berjalan.
+      setAutoPilotIdeas((prev) => (prev.length > 0 ? [] : prev));
       return;
     }
     const key = s.appliedItems.map((i) => i.edit.id).join('|');
