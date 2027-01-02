@@ -167,7 +167,7 @@ export default function App() {
       void chat.handleContinueMessage(messageId);
     },
     onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => {
-      chat.handleRequestAiFixMultiplePatches(edit);
+      chat.handleRequestAiFixMultiplePatches([edit]);
     },
     // WORK PLAN: tombol "Mulai Tahap N" mengisi kotak chat utama (menunggu klik user).
     onSendPromptToMainChat: (prompt: string) => {
@@ -578,12 +578,13 @@ export default function App() {
   }, []);
 
   const handleClearChatHistory = useCallback((): void => {
+    driveChat.handleClearChatCache();
     chat.clearMessages();
     pushToast({
       type: 'info',
       title: 'Riwayat chat dihapus',
     });
-  }, [chat.clearMessages, pushToast]);
+  }, [chat.clearMessages, driveChat.handleClearChatCache, pushToast]);
 
   const handleOpenFilesDrawer = useCallback((): void => {
     setSidebarOpen((v) => !v);
@@ -821,11 +822,6 @@ export default function App() {
     ]
   );
 
-  // Penghitung token sesi chat AI utama (masuk + keluar, akumulasi seluruh pesan).
-  // Dihitung dari pesan yang sudah di-debounce agar badge TopBar tidak memicu
-  // render ulang pada tiap chunk streaming.
-  const sessionTokenUsage = useMemo(() => sumSessionTokenUsage(debouncedMessages), [debouncedMessages]);
-
   // Hitung pemakaian context token live (hingga 1.000.000 token).
   // Pesan & input di-debounce agar estimasi token yang berat tidak dihitung ulang
   // pada setiap ketikan maupun setiap chunk streaming — referensi objek contextUsage
@@ -833,6 +829,11 @@ export default function App() {
   const debouncedMessages = useDebouncedValue(chat.messages, 400);
   const debouncedChatInput = useDebouncedValue(chat.chatInput, 250);
   const debouncedChatImages = useDebouncedValue(chat.chatImages, 200);
+
+  // Penghitung token sesi chat AI utama (masuk + keluar, akumulasi seluruh pesan).
+  // Dihitung dari pesan yang sudah di-debounce agar badge TopBar tidak memicu
+  // render ulang pada tiap chunk streaming.
+  const sessionTokenUsage = useMemo(() => sumSessionTokenUsage(debouncedMessages), [debouncedMessages]);
   const contextUsage = useMemo(
     () =>
       computeContextUsage(
@@ -964,6 +965,7 @@ export default function App() {
                 isPulling={github.isPulling}
                 onPull={() => void github.handlePull()}
                 onNewChat={() => {
+                  driveChat.handleClearChatCache();
                   chat.clearMessages();
                   if (window.innerWidth < 1024) setSidebarOpen(false);
                 }}
@@ -985,7 +987,7 @@ export default function App() {
           onContinueMessage={chat.handleContinueMessage}
           onDismissTruncated={chat.handleDismissTruncated}
           onStopStreaming={chat.handleStopStreaming}
-          onClearChat={chat.clearMessages}
+          onClearChat={handleClearChatHistory}
           isStreaming={chat.isStreaming}
           config={provState.config}
           configuredSecrets={provState.configuredSecrets}

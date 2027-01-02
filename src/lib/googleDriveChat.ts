@@ -11,6 +11,7 @@ import type {
 
 export const DRIVE_CHAT_FOLDER_NAME = 'KodeSync Studio - Chat History';
 const LOCAL_CHAT_CACHE_PREFIX = 'kodesync-chat-cache-v2::';
+const LOCAL_CHAT_CLEARED_PREFIX = 'kodesync-chat-cleared-v1::';
 const DRIVE_AUTOSAVE_PREF_KEY = 'kodesync-drive-autosave';
 
 export interface ChatSessionOwner {
@@ -375,6 +376,55 @@ export function writeLocalRepoChatCache(
     window.localStorage.setItem(key, JSON.stringify(record));
   } catch {
     // Abaikan jika kuota localStorage penuh atau diblokir browser
+  }
+}
+
+function buildLocalClearedKey(repoFullName: string, ownerUsername?: string | null): string {
+  const userSlug = sanitizeOwnerSlug(ownerUsername) || 'anon';
+  return `${LOCAL_CHAT_CLEARED_PREFIX}${userSlug}::${normalizeRepoKey(repoFullName)}`;
+}
+
+export function clearLocalRepoChatCache(
+  repoFullName: string,
+  ownerUsername?: string | null
+): void {
+  try {
+    const key = buildLocalCacheKey(repoFullName, ownerUsername);
+    window.localStorage.removeItem(key);
+  } catch {
+    // Abaikan jika localStorage tidak tersedia
+  }
+}
+
+export function readLocalChatClearedAt(
+  repoFullName: string,
+  ownerUsername?: string | null
+): number | null {
+  try {
+    const key = buildLocalClearedKey(repoFullName, ownerUsername);
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalChatClearedAt(
+  repoFullName: string,
+  ownerUsername: string | null | undefined,
+  clearedAt: number | null
+): void {
+  try {
+    const key = buildLocalClearedKey(repoFullName, ownerUsername);
+    if (clearedAt && Number.isFinite(clearedAt) && clearedAt > 0) {
+      window.localStorage.setItem(key, String(clearedAt));
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Abaikan jika localStorage tidak tersedia
   }
 }
 

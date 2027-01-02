@@ -25,7 +25,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ProposedFileEdit } from '../types';
-import type { ChangesSummary } from '../lib/changesTracker';
+import type { ProposedChangesSummary as ChangesSummary } from '../lib/changesTracker';
 import { isSensitivePath } from '../lib/assistantLint';
 import { AppliedArchiveModal } from './AppliedArchiveModal';
 import { AssistantFollowUpChat } from './assistant/AssistantFollowUpChat';
@@ -49,7 +49,7 @@ interface ChangesAssistantPanelProps {
   onApplyBatchItems: (items: { messageId: string; edit: ProposedFileEdit }[]) => void;
   onRejectEdit: (messageId: string, editId: string) => void;
   onRestoreRejectedEdit: (messageId: string, editId: string) => void;
-  onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => void;
+  onRequestAiFixMultiplePatches: (edits: ProposedFileEdit[]) => void;
   onPreviewTrackedEdit: (edit: ProposedFileEdit) => void;
   onApprovePendingAction?: (prompt: string, targetFiles: string[]) => void;
   onJumpToChatEdit?: (msgId: string, editId: string) => void;
@@ -99,6 +99,12 @@ export function ChangesAssistantPanel({
     }
     return map;
   }, [advice]);
+
+  const pathByOrder = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const item of summary.items) map[item.order] = item.edit.path;
+    return map;
+  }, [summary.items]);
 
   // GUARDRAIL: file sensitif tidak boleh ikut tombol batch — wajib diterapkan
   // satu per satu lewat konfirmasi dua lapis di App.
@@ -209,7 +215,8 @@ export function ChangesAssistantPanel({
     lines.push('## Progres Rencana', `${a.planProgressPct}% — ${a.planProgressNote}`, '');
     lines.push('## Verdict per File', '');
     for (const it of a.items) {
-      lines.push(`- **#${it.order}** \`${it.path}\` — verdict: **${it.verdict}**, risiko: ${it.risk}`);
+      const itemPath = pathByOrder[it.order] || `#${it.order}`;
+      lines.push(`- **#${it.order}** \`${itemPath}\` — verdict: **${it.verdict}**, risiko: ${it.risk}`);
       if (it.tip) lines.push(`  - Tip: ${it.tip}`);
     }
     if (assistantAi.lintFindings.length > 0) {
@@ -225,7 +232,7 @@ export function ChangesAssistantPanel({
     link.download = `review-asisten-${new Date().toISOString().slice(0, 10)}.md`;
     link.click();
     URL.revokeObjectURL(url);
-  }, [assistantAi.advice, assistantAi.lintFindings]);
+  }, [assistantAi.advice, assistantAi.lintFindings, pathByOrder]);
 
   const nextActionable = summary.pendingItems[0] || null;
   const alignmentMeta = advice ? ALIGNMENT_META[advice.alignmentStatus] : null;
@@ -493,6 +500,7 @@ export function ChangesAssistantPanel({
         {(advice || assistantAi.followUpMessages.length > 0) && (
           <AssistantFollowUpChat
             assistantAi={assistantAi}
+            itemPaths={pathByOrder}
             isMainStreaming={isStreaming}
             onSendPromptToMainChat={onSendPromptToMainChat}
           />
@@ -651,7 +659,7 @@ export function ChangesAssistantPanel({
               onApplyEdit={onApplyTrackedEdit}
               onRejectEdit={onRejectEdit}
               onRestoreRejectedEdit={onRestoreRejectedEdit}
-              onRequestAiFixPatch={onRequestAiFixMultiplePatches}
+              onRequestAiFixPatch={(edit) => onRequestAiFixMultiplePatches([edit])}
             />
           ))
         )}

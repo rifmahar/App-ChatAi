@@ -17,6 +17,7 @@ import type {
   OpenRouterConfig,
   OpenRouterKeyInfo,
   OpenRouterModel,
+  ProposedFileEdit,
   WorkspaceFile,
 } from '../types';
 import type { ProposedChangesSummary } from '../lib/changesTracker';
@@ -289,6 +290,7 @@ export function useAssistantAi({
         advice?: AssistantAiAdvice | null;
         responseReview?: AssistantResponseReview | null;
         followUpMessages?: AssistantFollowUpMessage[];
+        workPlan?: WorkPlan | null;
         sessionTokens?: number;
       };
       // Cache dari pesan/chat lain → buang, jangan dipulihkan.
@@ -407,6 +409,51 @@ export function useAssistantAi({
   const debouncedLatestDigest = useDebouncedValue(latestDigest, AUTO_REVIEW_DEBOUNCE_MS);
   // Respons AI utama terakhir (versi stabil) — dasar semua aksi Auto-Pilot.
   const debouncedLastAssistant = useDebouncedValue(lastAssistantMessage, 1200);
+
+  const budgetExhausted = sessionTokens >= maxSessionTokens;
+  const budgetGuardMessage = useMemo(
+    () =>
+      `Budget token sesi tercapai (${sessionTokens.toLocaleString('id-ID')}/` +
+      `${maxSessionTokens.toLocaleString('id-ID')}). ` +
+      'Naikkan batas di Opsi Cepat Asisten untuk melanjutkan review AI.',
+    [sessionTokens, maxSessionTokens]
+  );
+
+  // Di-memo agar referensi objek stabil. `effectiveTarget` dipakai sebagai dependency
+  // useMemo(assistantAiPanelBinding) di App — versi IIFE membuat memo itu selalu pecah,
+  // sehingga SettingsModal & EditorAndDiffPanel ikut render ulang tiap render App.
+  const effectiveTarget = useMemo(() => {
+    try {
+      return resolveAssistantTarget(config, activeConfig, providers);
+    } catch {
+      return null;
+    }
+  }, [config, activeConfig, providers]);
+
+  // Lint lokal 0-token atas seluruh antrean usulan — diekspos ke panel dan
+  // otomatis ikut disisipkan ke prompt review AI oleh assistantAdvisor.
+  const lintFindings = useMemo(
+    () => runLocalAssistantLint(changesSummary.items, workspaceFiles),
+    [changesSummary.items, workspaceFiles]
+  );
+
+  const canTestConnection = (() => {
+    if (!effectiveTarget || !effectiveTarget.baseUrl) return false;
+    const cleanSecret = normalizeSecretEnvName(effectiveTarget.secretEnvName || '');
+    const secretReady = Boolean(cleanSecret) && configuredSecrets.includes(cleanSecret);
+    const matchedProfile =
+      effectiveTarget.providerId
+        ? providers.find((p) => p.id === effectiveTarget.providerId)
+        : undefined;
+    const sheetKeyReady = Boolean(
+      config.providerSource === '__active__'
+        ? activeConfig.hasSheetApiKey
+        : matchedProfile?.hasSheetApiKey
+    );
+    return Boolean(effectiveTarget.apiKey.trim()) || secretReady || sheetKeyReady;
+  })();
+
+  const runArchiveAuditRef = useRef<(() => Promise<void>) | null>(null);
 
   // ===== WORK PLAN: ekstraksi regex 0-token dari jawaban AI utama =====
   useEffect(() => {
@@ -531,8 +578,8 @@ export function useAssistantAi({
       title: 'Auto-Pilot: seluruh tahapan selesai',
       detail: 'Menjalankan review hasil akhir atas seluruh perubahan yang diterapkan...',
     });
-    void runArchiveAudit();
-  }, [config.autoPilot, workPlan, budgetExhausted, changesSummary.appliedItems.length, runArchiveAudit]);
+    void runArchiveAuditRef.current?.();
+  }, [config.autoPilot, workPlan, budgetExhausted, changesSummary.appliedItems.length]);
 
   const updateConfig = useCallback((patch: Partial<AssistantAiConfig>): void => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -680,15 +727,6 @@ export function useAssistantAi({
     ]
   );
 
-  const budgetExhausted = sessionTokens >= maxSessionTokens;
-  const budgetGuardMessage = useMemo(
-    () =>
-      `Budget token sesi tercapai (${sessionTokens.toLocaleString('id-ID')}/` +
-      `${maxSessionTokens.toLocaleString('id-ID')}). ` +
-      'Naikkan batas di Opsi Cepat Asisten untuk melanjutkan review AI.',
-    [sessionTokens, maxSessionTokens]
-  );
-
   const loadModels = useCallback(async (): Promise<void> => {
     let target;
     try {
@@ -725,40 +763,6 @@ export function useAssistantAi({
       setIsLoadingModels(false);
     }
   }, [config, activeConfig, providers, pushToast]);
-
-  // Di-memo agar referensi objek stabil. `effectiveTarget` dipakai sebagai dependency
-  // useMemo(assistantAiPanelBinding) di App — versi IIFE membuat memo itu selalu pecah,
-  // sehingga SettingsModal & EditorAndDiffPanel ikut render ulang tiap render App.
-  const effectiveTarget = useMemo(() => {
-    try {
-      return resolveAssistantTarget(config, activeConfig, providers);
-    } catch {
-      return null;
-    }
-  }, [config, activeConfig, providers]);
-
-  // Lint lokal 0-token atas seluruh antrean usulan — diekspos ke panel dan
-  // otomatis ikut disisipkan ke prompt review AI oleh assistantAdvisor.
-  const lintFindings = useMemo(
-    () => runLocalAssistantLint(changesSummary.items, workspaceFiles),
-    [changesSummary.items, workspaceFiles]
-  );
-
-  const canTestConnection = (() => {
-    if (!effectiveTarget || !effectiveTarget.baseUrl) return false;
-    const cleanSecret = normalizeSecretEnvName(effectiveTarget.secretEnvName || '');
-    const secretReady = Boolean(cleanSecret) && configuredSecrets.includes(cleanSecret);
-    const matchedProfile =
-      effectiveTarget.providerId
-        ? providers.find((p) => p.id === effectiveTarget.providerId)
-        : undefined;
-    const sheetKeyReady = Boolean(
-      config.providerSource === '__active__'
-        ? activeConfig.hasSheetApiKey
-        : matchedProfile?.hasSheetApiKey
-    );
-    return Boolean(effectiveTarget.apiKey.trim()) || secretReady || sheetKeyReady;
-  })();
 
   const testConnection = useCallback(async (): Promise<void> => {
     let target;
@@ -979,6 +983,10 @@ export function useAssistantAi({
       }
     }
   }, [config, activeConfig, providers, changesSummary, workspaceFiles, messages, pushToast, budgetExhausted, budgetGuardMessage]);
+
+  useEffect(() => {
+    runArchiveAuditRef.current = runArchiveAudit;
+  }, [runArchiveAudit]);
 
   // Reset saat seluruh riwayat chat dibersihkan
   useEffect(() => {

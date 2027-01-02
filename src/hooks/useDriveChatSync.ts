@@ -28,6 +28,7 @@ import {
 } from '../lib/googleDriveAuth';
 import {
   buildDriveChatRecord,
+  clearLocalRepoChatCache,
   deleteDriveChatFile,
   DriveAuthExpiredError,
   isDriveFileMatchingUser,
@@ -35,10 +36,12 @@ import {
   normalizeRepoKey,
   readDriveAutoSavePref,
   readDriveChatHistory,
+  readLocalChatClearedAt,
   readLocalRepoChatCache,
   repoKeyToDriveFilename,
   upsertDriveChatHistory,
   writeDriveAutoSavePref,
+  writeLocalChatClearedAt,
   writeLocalRepoChatCache,
   type ChatSessionOwner,
 } from '../lib/googleDriveChat';
@@ -267,6 +270,7 @@ export function useDriveChatSync({
             })();
 
         replaceMessages(record.messages);
+        writeLocalChatClearedAt(record.repoFullName, appUser?.username, null);
         writeLocalRepoChatCache(record, appUser?.username);
         if (record.projectMemory && !config.projectMemory.trim()) {
           setConfig((prev) => ({
@@ -376,8 +380,16 @@ export function useDriveChatSync({
                 role: currentUser.role,
               })
           );
+          const clearedAt = readLocalChatClearedAt(activeRepoKey, currentUser.username);
+          const remoteMs = matched ? Date.parse(matched.modifiedTime || '') : NaN;
+          const skipAutoRestore =
+            Boolean(clearedAt) && (!Number.isFinite(remoteMs) || remoteMs <= (clearedAt ?? 0));
+          if (clearedAt && Number.isFinite(remoteMs) && remoteMs > clearedAt) {
+            writeLocalChatClearedAt(activeRepoKey, currentUser.username, null);
+          }
           if (
             matched &&
+            !skipAutoRestore &&
             messagesRef.current.length === 0 &&
             autoLoadedKeyRef.current !== targetKey
           ) {
@@ -468,6 +480,7 @@ export function useDriveChatSync({
         messages: messagesRef.current,
         owner: sessionOwner,
       });
+      writeLocalChatClearedAt(activeRepoKey, appUser?.username, null);
       writeLocalRepoChatCache(record, appUser?.username);
 
       setIsSyncingDrive(true);
@@ -662,6 +675,7 @@ export function useDriveChatSync({
         messages,
         owner: sessionOwner,
       });
+      writeLocalChatClearedAt(activeRepoKey, appUser.username, null);
       writeLocalRepoChatCache(record, appUser.username);
     }, 600);
     return () => window.clearTimeout(timer);
@@ -700,7 +714,21 @@ export function useDriveChatSync({
             isDriveFileMatchingUser(f, sessionOwner)
         ) || null;
 
-      if (driveConnected && matched && !cancelled && autoLoadedKeyRef.current !== targetKey) {
+      const clearedAt = readLocalChatClearedAt(activeRepoKey, appUser.username);
+      const remoteMs = matched ? Date.parse(matched.modifiedTime || '') : NaN;
+      const skipDriveAutoRestore =
+        Boolean(clearedAt) && (!Number.isFinite(remoteMs) || remoteMs <= (clearedAt ?? 0));
+      if (clearedAt && Number.isFinite(remoteMs) && remoteMs > clearedAt) {
+        writeLocalChatClearedAt(activeRepoKey, appUser.username, null);
+      }
+
+      if (
+        driveConnected &&
+        matched &&
+        !skipDriveAutoRestore &&
+        !cancelled &&
+        autoLoadedKeyRef.current !== targetKey
+      ) {
         autoLoadedKeyRef.current = targetKey;
         const ok = await loadFromDriveFile(matched.fileId, {
           silent: activeRepoKey === 'local/workspace',
@@ -708,6 +736,13 @@ export function useDriveChatSync({
           forceServer: serverModeActive,
         });
         if (ok) return;
+      }
+
+      if (clearedAt && !Number.isFinite(remoteMs)) {
+        return;
+      }
+      if (clearedAt && Number.isFinite(remoteMs) && remoteMs <= clearedAt) {
+        return;
       }
 
       const localCached = readLocalRepoChatCache(activeRepoKey, appUser.username);
@@ -875,6 +910,14 @@ export function useDriveChatSync({
     }
   }, [confirmAction, executeSaveToDrive, handleExpiredToken, pushToast, serverModeActive]);
 
+  const handleClearChatCache = useCallback((): void => {
+    clearLocalRepoChatCache(activeRepoKey, appUser?.username);
+    writeLocalChatClearedAt(activeRepoKey, appUser?.username, Date.now());
+    if (appUser) {
+      autoLoadedKeyRef.current = `${appUser.id}::${activeRepoKey}`;
+    }
+  }, [activeRepoKey, appUser]);
+
   return {
     driveMode,
     serverDriveStatus,
@@ -910,5 +953,6 @@ export function useDriveChatSync({
     requestSaveToDrive,
     requestToggleAutoSaveDrive,
     requestDeleteDriveFile,
+    handleClearChatCache,
   };
 }

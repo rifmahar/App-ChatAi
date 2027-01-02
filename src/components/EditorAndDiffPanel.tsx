@@ -236,15 +236,14 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
       {/* Panel Perubahan & Asisten Koding */}
       {props.activeTab === 'changes' && (
         <ChangesAssistantPanel
-          summary={props.changesSummary}
+          changesSummary={props.changesSummary}
           assistantAi={props.assistantAi}
           isStreaming={props.isStreaming}
-          onPreviewEdit={props.onPreviewTrackedEdit}
-          onApplyEdit={props.onApplyTrackedEdit}
+          onPreviewTrackedEdit={props.onPreviewTrackedEdit}
+          onApplyTrackedEdit={props.onApplyTrackedEdit}
           onApplyBatchItems={props.onApplyBatchItems}
           onRejectEdit={props.onRejectEdit}
           onRestoreRejectedEdit={props.onRestoreRejectedEdit}
-          onRequestAiFixPatch={(edit) => props.onRequestAiFixPatch(edit)}
           onRequestAiFixMultiplePatches={props.onRequestAiFixMultiplePatches}
           onApprovePendingAction={props.onApprovePendingAction}
           onJumpToChatEdit={props.onJumpToChatEdit}

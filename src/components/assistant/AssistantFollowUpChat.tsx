@@ -11,6 +11,7 @@ import { isSensitivePath } from '../../lib/assistantLint';
 
 interface AssistantFollowUpChatProps {
   assistantAi: AssistantAiPanelBinding;
+  itemPaths?: Record<number, string>;
   isMainStreaming: boolean;
   onSendPromptToMainChat?: (prompt: string) => void;
 }
@@ -26,7 +27,10 @@ interface QuickChip {
 const MAX_CHIPS = 4;
 
 /** Susun saran pertanyaan cepat dari laporan review + lint lokal yang sudah ada. */
-function buildQuickChips(assistantAi: AssistantAiPanelBinding): QuickChip[] {
+function buildQuickChips(
+  assistantAi: AssistantAiPanelBinding,
+  itemPaths: Record<number, string> = {}
+): QuickChip[] {
   const chips: QuickChip[] = [];
   const advice = assistantAi.advice;
 
@@ -34,10 +38,11 @@ function buildQuickChips(assistantAi: AssistantAiPanelBinding): QuickChip[] {
     // 1) Item dengan verdict reject — pertanyaan paling umum: "kenapa ditolak?"
     for (const it of advice.items) {
       if (it.verdict === 'reject' && chips.length < MAX_CHIPS) {
+        const itemPath = itemPaths[it.order] || `#${it.order}`;
         chips.push({
           key: `rej-${it.order}`,
           label: `Kenapa #${it.order} ditolak?`,
-          question: `Kenapa item #${it.order} (${it.path}) kamu tolak? Jelaskan masalah utamanya.`,
+          question: `Kenapa item #${it.order} (${itemPath}) kamu tolak? Jelaskan masalah utamanya.`,
           itemOrder: it.order,
         });
       }
@@ -45,21 +50,23 @@ function buildQuickChips(assistantAi: AssistantAiPanelBinding): QuickChip[] {
     // 2) Item verdict review — minta penjelasan risiko.
     for (const it of advice.items) {
       if (it.verdict === 'review' && chips.length < MAX_CHIPS) {
+        const itemPath = itemPaths[it.order] || `#${it.order}`;
         chips.push({
           key: `rev-${it.order}`,
           label: `Apa risiko #${it.order}?`,
-          question: `Apa risiko item #${it.order} (${it.path}) yang perlu saya periksa sebelum menyetujui?`,
+          question: `Apa risiko item #${it.order} (${itemPath}) yang perlu saya periksa sebelum menyetujui?`,
           itemOrder: it.order,
         });
       }
     }
     // 3) File sensitif pada laporan — jelaskan guardrail.
     for (const it of advice.items) {
-      if (isSensitivePath(it.path) && chips.length < MAX_CHIPS) {
+      const itemPath = itemPaths[it.order] || '';
+      if (itemPath && isSensitivePath(itemPath) && chips.length < MAX_CHIPS) {
         chips.push({
           key: `sens-${it.order}`,
           label: `Kenapa #${it.order} sensitif?`,
-          question: `Kenapa file #${it.order} (${it.path}) ditandai sensitif dan apa dampaknya bila diterapkan?`,
+          question: `Kenapa file #${it.order} (${itemPath}) ditandai sensitif dan apa dampaknya bila diterapkan?`,
           itemOrder: it.order,
         });
       }
@@ -106,6 +113,7 @@ function splitPromptLine(content: string): { body: string; prompt: string | null
 
 export function AssistantFollowUpChat({
   assistantAi,
+  itemPaths,
   isMainStreaming,
   onSendPromptToMainChat,
 }: AssistantFollowUpChatProps) {
@@ -116,9 +124,9 @@ export function AssistantFollowUpChat({
   const quickChips = useMemo(
     () =>
       assistantAi.followUpMessages.length === 0 && !budgetLocked && !assistantAi.isAskingFollowUp
-        ? buildQuickChips(assistantAi)
+        ? buildQuickChips(assistantAi, itemPaths)
         : [],
-    [assistantAi, budgetLocked]
+    [assistantAi, budgetLocked, itemPaths]
   );
 
   const submit = () => {
