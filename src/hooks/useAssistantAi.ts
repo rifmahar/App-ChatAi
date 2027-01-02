@@ -1,7 +1,7 @@
 /**
  * useAssistantAi — mengelola konfigurasi endpoint/model Asisten Koding Hybrid,
- * review AI otomatis saat usulan baru selesai muncul, audit modal Arsip Perbaikan,
- * serta penghitung token sesi.
+ * review AI otomatis saat usulan baru selesai muncul (dengan debounce anti-spam),
+ * audit modal Arsip Perbaikan, serta budget token sesi (mode hemat saat cap tercapai).
  *
  * Prinsip keamanan: API Key kustom hanya disimpan di memori React (tidak pernah di localStorage).
  */
@@ -11,6 +11,7 @@ import type {
   AssistantAiAdvice,
   AssistantAiConfig,
   AssistantArchiveAudit,
+  AssistantFollowUpMessage,
   AssistantResponseReview,
   ChatMessage,
   OpenRouterConfig,
@@ -24,6 +25,7 @@ import {
   resolveAssistantTarget,
   runAssistantAiAnalysis,
   runAssistantArchiveAudit,
+  runAssistantFollowUp,
   runAssistantResponseReview,
 } from '../lib/assistantAdvisor';
 import {
@@ -31,13 +33,36 @@ import {
   extractMainAiDigest,
 } from '../lib/assistantDigest';
 import { fetchProviderModels } from '../lib/providerClient';
+import { runLocalAssistantLint } from '../lib/assistantLint';
+import { detectPendingAiAction } from '../lib/pendingActionDetector';
 import {
   normalizeSecretEnvName,
   runGatewayConnectionTest,
 } from '../lib/providerHelpers';
+import { useDebouncedValue } from './useDebouncedValue';
 import type { PushToastFn } from './useToasts';
 
 const STORAGE_KEY = 'kodesync-assistant-ai-prefs';
+const BUDGET_STORAGE_KEY = 'kodesync-assistant-ai-budget-cap';
+const DEFAULT_MAX_SESSION_TOKENS = 20000;
+const MIN_BUDGET_TOKENS = 1000;
+const MAX_BUDGET_TOKENS = 2_000_000;
+// Jeda sebelum auto-review dipicu setelah antrean berhenti berubah — mencegah
+// review berbayar terpanggil berulang saat user menolak/menerapkan file satu per satu.
+const AUTO_REVIEW_DEBOUNCE_MS = 1500;
+
+// ===== PERSIST REVIEW (Fase 2) =====
+// Cache hasil review + thread follow-up per sesi chat di sessionStorage agar
+// bertahan melewati reload tab. Kunci validasi (digestMessageId) memastikan cache
+// hanya dipulihkan untuk pesan AI utama yang sama.
+const REVIEW_CACHE_KEY = 'kodesync-assistant-review-cache';
+// Batas ukuran payload cache — digest/advice ekstrem tidak boleh mengguncang kuota storage.
+const MAX_REVIEW_CACHE_BYTES = 120_000;
+
+// ===== AUTO-PILOT =====
+// Batas aksi otomatis per sesi chat — mencegah loop tak terkendali (mis. continue
+// berulang tanpa kemajuan). Setelah habis, Auto-Pilot berhenti dan memberi tahu user.
+const AUTO_PILOT_MAX_ACTIONS = 10;
 
 export interface UseAssistantAiOptions {
   activeConfig: OpenRouterConfig;
@@ -48,6 +73,10 @@ export interface UseAssistantAiOptions {
   messages: ChatMessage[];
   isMainStreaming: boolean;
   pushToast: PushToastFn;
+  /** AUTO-PILOT: lanjutkan respons AI utama yang terpotong (dipanggil otomatis). */
+  onContinueMessage: (messageId: string) => void;
+  /** AUTO-PILOT: minta AI utama membuat ulang patch yang gagal diterapkan. */
+  onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => void;
 }
 
 export function useAssistantAi({
@@ -59,6 +88,8 @@ export function useAssistantAi({
   messages,
   isMainStreaming,
   pushToast,
+  onContinueMessage,
+  onRequestAiFixMultiplePatches,
 }: UseAssistantAiOptions) {
   const [config, setConfig] = useState<AssistantAiConfig>(() => {
     try {
@@ -80,6 +111,7 @@ export function useAssistantAi({
         autoAnalyzeOnFailure: Boolean(parsed.autoAnalyzeOnFailure),
         autoReviewOnNewEdits:
           typeof parsed.autoReviewOnNewEdits === 'boolean' ? parsed.autoReviewOnNewEdits : true,
+        autoPilot: parsed.autoPilot === true,
       };
     } catch {
       return DEFAULT_ASSISTANT_AI_CONFIG;
@@ -96,12 +128,37 @@ export function useAssistantAi({
         model: config.model,
         autoAnalyzeOnFailure: config.autoAnalyzeOnFailure,
         autoReviewOnNewEdits: config.autoReviewOnNewEdits,
+        autoPilot: config.autoPilot === true,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(nonSecretPrefs));
     } catch {
       // Abaikan jika storage tidak tersedia
     }
   }, [config]);
+
+  // ===== BUDGET TOKEN SESI (C.11) =====
+  // Batas dipersist terpisah dari prefs (angka non-sensitif, tidak perlu menyentuh AssistantAiConfig).
+  const [maxSessionTokens, setMaxSessionTokens] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(BUDGET_STORAGE_KEY);
+      const n = raw ? Number.parseInt(raw, 10) : NaN;
+      return Number.isFinite(n) && n >= MIN_BUDGET_TOKENS ? n : DEFAULT_MAX_SESSION_TOKENS;
+    } catch {
+      return DEFAULT_MAX_SESSION_TOKENS;
+    }
+  });
+
+  const updateBudgetCap = useCallback((n: number): void => {
+    const safe = Number.isFinite(n)
+      ? Math.min(MAX_BUDGET_TOKENS, Math.max(MIN_BUDGET_TOKENS, Math.round(n)))
+      : DEFAULT_MAX_SESSION_TOKENS;
+    setMaxSessionTokens(safe);
+    try {
+      localStorage.setItem(BUDGET_STORAGE_KEY, String(safe));
+    } catch {
+      // Abaikan jika storage tidak tersedia
+    }
+  }, []);
 
   const [models, setModels] = useState<OpenRouterModel[]>([]);
   const [keyInfo, setKeyInfo] = useState<OpenRouterKeyInfo | null>(null);
@@ -122,12 +179,38 @@ export function useAssistantAi({
   const [responseReviewError, setResponseReviewError] = useState<string | null>(null);
 
   const [sessionTokens, setSessionTokens] = useState(0);
+
+  // ===== FOLLOW-UP CHAT (tanya-jawab dengan Asisten pada laporan review) =====
+  const [followUpMessages, setFollowUpMessages] = useState<AssistantFollowUpMessage[]>([]);
+  const [isAskingFollowUp, setIsAskingFollowUp] = useState(false);
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
   const archiveAbortRef = useRef<AbortController | null>(null);
   const responseAbortRef = useRef<AbortController | null>(null);
   const lastAutoReviewKeyRef = useRef<string>('');
   const lastAutoResponseKeyRef = useRef<string>('');
   const lastAutoFailureKeyRef = useRef<string>('');
+  const budgetWarnedRef = useRef(false);
+  const followUpAbortRef = useRef<AbortController | null>(null);
+  // Ref agar askFollowUp selalu membaca riwayat terbaru tanpa masuk deps callback.
+  const followUpMessagesRef = useRef<AssistantFollowUpMessage[]>([]);
+  useEffect(() => {
+    followUpMessagesRef.current = followUpMessages;
+  }, [followUpMessages]);
+
+  // ===== AUTO-PILOT: state & ref dedupe =====
+  const [autoPilotActionsUsed, setAutoPilotActionsUsed] = useState(0);
+  const [autoPilotIdeas, setAutoPilotIdeas] = useState<string[]>([]);
+  const autoContinuedMsgIdRef = useRef('');
+  const autoFixKeyRef = useRef('');
+  const fileAskNotifiedRef = useRef('');
+  const ideasDoneKeyRef = useRef('');
+  const autoPilotWarnedRef = useRef(false);
+
+  const clearAutoPilotIdeas = useCallback((): void => {
+    setAutoPilotIdeas([]);
+  }, []);
 
   // Ekstraksi lokal (0 token) jawaban AI utama terakhir — selalu siap bahkan sebelum API dipanggil
   const lastAssistantMessage = useMemo(() => {
@@ -150,6 +233,125 @@ export function useAssistantAi({
     }
     return buildLocalResponseReview(latestDigest);
   }, [latestDigest, aiResponseReview]);
+
+  // ===== PULIHKAN CACHE REVIEW (Fase 2) — sekali, saat digest pertama tersedia =====
+  const reviewCacheRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!latestDigest || reviewCacheRestoredRef.current) return;
+    reviewCacheRestoredRef.current = true;
+    try {
+      const raw = sessionStorage.getItem(REVIEW_CACHE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        digestMessageId?: string | null;
+        pendingKey?: string;
+        failedKey?: string;
+        advice?: AssistantAiAdvice | null;
+        responseReview?: AssistantResponseReview | null;
+        followUpMessages?: AssistantFollowUpMessage[];
+        sessionTokens?: number;
+      };
+      // Cache dari pesan/chat lain → buang, jangan dipulihkan.
+      if (parsed.digestMessageId !== latestDigest.messageId) {
+        sessionStorage.removeItem(REVIEW_CACHE_KEY);
+        return;
+      }
+      // 1) Laporan review changes (validasi bentuk minimum).
+      if (parsed.advice && typeof parsed.advice.workSummary === 'string') {
+        setAdvice(parsed.advice);
+      }
+      // 2) Review jawaban AI utama — hanya hasil mode 'ai' (mode lokal dihitung ulang gratis).
+      if (
+        parsed.responseReview &&
+        parsed.responseReview.mode === 'ai' &&
+        parsed.responseReview.sourceMessageId === latestDigest.messageId
+      ) {
+        setAiResponseReview(parsed.responseReview);
+        // Cegah auto-review mengulang hasil yang sudah ada.
+        lastAutoResponseKeyRef.current = `${latestDigest.messageId}:${latestDigest.originalChars}`;
+      }
+      // 3) Thread follow-up.
+      if (Array.isArray(parsed.followUpMessages)) {
+        setFollowUpMessages(parsed.followUpMessages);
+      }
+      // 4) Pemakaian budget token sesi.
+      if (Number.isFinite(parsed.sessionTokens) && (parsed.sessionTokens ?? 0) > 0) {
+        setSessionTokens(parsed.sessionTokens as number);
+      }
+      // 5) Anti-review-ulang: bila antrean pending/failed identik dengan saat save,
+      //    pulihkan kunci dedupe agar reload tidak memicu review berbayar ulang.
+      const currentPendingKey = changesSummary.pendingItems
+        .map((i) => `${i.edit.id}:${i.edit.path}:${i.edit.action}`)
+        .join('|');
+      if (parsed.pendingKey !== undefined && parsed.pendingKey === currentPendingKey) {
+        lastAutoReviewKeyRef.current = currentPendingKey;
+      }
+      const currentFailedKey = changesSummary.failedItems
+        .map((i) => `${i.edit.id}:${i.status}:${i.edit.failedPatchCount ?? 0}`)
+        .join('|');
+      if (parsed.failedKey !== undefined && parsed.failedKey === currentFailedKey) {
+        lastAutoFailureKeyRef.current = currentFailedKey;
+      }
+    } catch {
+      // Cache korup / JSON tidak valid → abaikan dan biarkan dibuat ulang.
+      try {
+        sessionStorage.removeItem(REVIEW_CACHE_KEY);
+      } catch {
+        // storage tidak tersedia
+      }
+      // Auto-Pilot: reset seluruh penghitung & dedupe per sesi chat.
+      setAutoPilotActionsUsed(0);
+      setAutoPilotIdeas([]);
+      autoContinuedMsgIdRef.current = '';
+      autoFixKeyRef.current = '';
+      fileAskNotifiedRef.current = '';
+      ideasDoneKeyRef.current = '';
+      autoPilotWarnedRef.current = false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestDigest]);
+
+  // ===== SIMPAN CACHE REVIEW (Fase 2) — setelah upaya pemulihan pertama selesai =====
+  useEffect(() => {
+    if (!reviewCacheRestoredRef.current) return;
+    try {
+      const payload = JSON.stringify({
+        digestMessageId: latestDigest?.messageId ?? null,
+        pendingKey: changesSummary.pendingItems
+          .map((i) => `${i.edit.id}:${i.edit.path}:${i.edit.action}`)
+          .join('|'),
+        failedKey: changesSummary.failedItems
+          .map((i) => `${i.edit.id}:${i.status}:${i.edit.failedPatchCount ?? 0}`)
+          .join('|'),
+        advice,
+        responseReview: aiResponseReview,
+        followUpMessages,
+        sessionTokens,
+        savedAt: Date.now(),
+      });
+      if (payload.length <= MAX_REVIEW_CACHE_BYTES) {
+        sessionStorage.setItem(REVIEW_CACHE_KEY, payload);
+      }
+    } catch {
+      // Kuota penuh / storage tidak tersedia — persist bersifat best-effort.
+    }
+  }, [latestDigest, advice, aiResponseReview, followUpMessages, sessionTokens, changesSummary.pendingItems, changesSummary.failedItems]);
+
+  // ===== DEBOUNCE AUTO-REVIEW (3.16) =====
+  // Selama streaming / saat user menolak-menerapkan file beruntun, identitas array
+  // terus berubah dan debounce terus di-reset. Review AI hanya dipicu 1,5 detik
+  // SETELAH antrean benar-benar stabil — panggilan berbayar jauh lebih hemat.
+  const debouncedPendingItems = useDebouncedValue(
+    changesSummary.pendingItems,
+    AUTO_REVIEW_DEBOUNCE_MS
+  );
+  const debouncedFailedItems = useDebouncedValue(
+    changesSummary.failedItems,
+    AUTO_REVIEW_DEBOUNCE_MS
+  );
+  const debouncedLatestDigest = useDebouncedValue(latestDigest, AUTO_REVIEW_DEBOUNCE_MS);
+  // Respons AI utama terakhir (versi stabil) — dasar semua aksi Auto-Pilot.
+  const debouncedLastAssistant = useDebouncedValue(lastAssistantMessage, 1200);
 
   const updateConfig = useCallback((patch: Partial<AssistantAiConfig>): void => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -183,6 +385,121 @@ export function useAssistantAi({
     setAiResponseReview(null);
     setResponseReviewError(null);
   }, []);
+
+  const clearFollowUps = useCallback((): void => {
+    setFollowUpMessages([]);
+    setFollowUpError(null);
+  }, []);
+
+  const stopFollowUp = useCallback((): void => {
+    followUpAbortRef.current?.abort();
+    followUpAbortRef.current = null;
+    setIsAskingFollowUp(false);
+  }, []);
+
+  /**
+   * Tanya Asisten tentang laporan review / item antrean.
+   * BOLEH dijalankan saat chat utama masih streaming (endpoint asisten terpisah);
+   * yang dikunci saat streaming hanyalah tombol "Kirim ke Chat Utama" di UI.
+   * Token pemakaian dihitung ke budget sesi yang sama dengan review lain.
+   */
+  const askFollowUp = useCallback(
+    async (question: string, itemOrder?: number): Promise<void> => {
+      const q = question.trim();
+      if (!q) return;
+      // GUARD BUDGET: follow-up juga berbayar — ikut cap token sesi.
+      if (budgetExhausted) {
+        setFollowUpError(budgetGuardMessage);
+        return;
+      }
+      if (!canTestConnection || !effectiveTarget?.model) {
+        setFollowUpError(
+          'Provider/model Asisten AI belum siap — atur terlebih dahulu di Pengaturan Asisten.'
+        );
+        return;
+      }
+      followUpAbortRef.current?.abort();
+      const controller = new AbortController();
+      followUpAbortRef.current = controller;
+
+      const userMsg: AssistantFollowUpMessage = {
+        id: `fu-${Date.now()}-u`,
+        role: 'user',
+        content: q,
+        createdAt: Date.now(),
+        itemOrder,
+      };
+      setFollowUpMessages((prev) => [...prev, userMsg]);
+      setIsAskingFollowUp(true);
+      setFollowUpError(null);
+      try {
+        const result = await runAssistantFollowUp({
+          assistantConfig: config,
+          activeConfig,
+          providers,
+          question: q,
+          itemOrder,
+          advice,
+          digest: latestDigest,
+          history: followUpMessagesRef.current
+            .slice(-6)
+            .map((m) => ({ role: m.role, content: m.content })),
+          queueStats: {
+            total: changesSummary.total,
+            pending: changesSummary.pendingCount,
+            failed: changesSummary.failedCount,
+            applied: changesSummary.appliedCount,
+            rejected: changesSummary.rejectedCount,
+          },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        const assistantMsg: AssistantFollowUpMessage = {
+          id: `fu-${Date.now()}-a`,
+          role: 'assistant',
+          content: result.content || '(Asisten tidak memberikan jawaban.)',
+          createdAt: Date.now(),
+          itemOrder,
+          model: result.model,
+          totalTokens: result.totalTokens,
+        };
+        setFollowUpMessages((prev) => [...prev, assistantMsg]);
+        if (result.totalTokens && result.totalTokens > 0) {
+          setSessionTokens((prev) => prev + (result.totalTokens || 0));
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Gagal bertanya ke Asisten AI.';
+        setFollowUpError(msg);
+      } finally {
+        if (followUpAbortRef.current === controller) {
+          followUpAbortRef.current = null;
+          setIsAskingFollowUp(false);
+        }
+      }
+    },
+    [
+      config,
+      activeConfig,
+      providers,
+      advice,
+      latestDigest,
+      changesSummary,
+      canTestConnection,
+      effectiveTarget?.model,
+      budgetExhausted,
+      budgetGuardMessage,
+    ]
+  );
+
+  const budgetExhausted = sessionTokens >= maxSessionTokens;
+  const budgetGuardMessage = useMemo(
+    () =>
+      `Budget token sesi tercapai (${sessionTokens.toLocaleString('id-ID')}/` +
+      `${maxSessionTokens.toLocaleString('id-ID')}). ` +
+      'Naikkan batas di Opsi Cepat Asisten untuk melanjutkan review AI.',
+    [sessionTokens, maxSessionTokens]
+  );
 
   const loadModels = useCallback(async (): Promise<void> => {
     let target;
@@ -221,13 +538,23 @@ export function useAssistantAi({
     }
   }, [config, activeConfig, providers, pushToast]);
 
-  const effectiveTarget = (() => {
+  // Di-memo agar referensi objek stabil. `effectiveTarget` dipakai sebagai dependency
+  // useMemo(assistantAiPanelBinding) di App — versi IIFE membuat memo itu selalu pecah,
+  // sehingga SettingsModal & EditorAndDiffPanel ikut render ulang tiap render App.
+  const effectiveTarget = useMemo(() => {
     try {
       return resolveAssistantTarget(config, activeConfig, providers);
     } catch {
       return null;
     }
-  })();
+  }, [config, activeConfig, providers]);
+
+  // Lint lokal 0-token atas seluruh antrean usulan — diekspos ke panel dan
+  // otomatis ikut disisipkan ke prompt review AI oleh assistantAdvisor.
+  const lintFindings = useMemo(
+    () => runLocalAssistantLint(changesSummary.items, workspaceFiles),
+    [changesSummary.items, workspaceFiles]
+  );
 
   const canTestConnection = (() => {
     if (!effectiveTarget || !effectiveTarget.baseUrl) return false;
@@ -314,6 +641,14 @@ export function useAssistantAi({
   const runResponseReview = useCallback(
     async (opts?: { silent?: boolean }): Promise<void> => {
       if (!latestDigest) return;
+      // GUARD BUDGET: hentikan review berbayar bila token sesi sudah habis.
+      if (budgetExhausted) {
+        setResponseReviewError(budgetGuardMessage);
+        if (!opts?.silent) {
+          pushToast({ type: 'error', title: 'Mode hemat aktif', detail: budgetGuardMessage });
+        }
+        return;
+      }
       responseAbortRef.current?.abort();
       const controller = new AbortController();
       responseAbortRef.current = controller;
@@ -355,12 +690,20 @@ export function useAssistantAi({
         }
       }
     },
-    [latestDigest, config, activeConfig, providers, messages, pushToast]
+    [latestDigest, config, activeConfig, providers, messages, pushToast, budgetExhausted, budgetGuardMessage]
   );
 
   const runAnalysis = useCallback(
     async (opts?: { silent?: boolean }): Promise<void> => {
       if (changesSummary.total === 0) return;
+      // GUARD BUDGET: hentikan review berbayar bila token sesi sudah habis.
+      if (budgetExhausted) {
+        setError(budgetGuardMessage);
+        if (!opts?.silent) {
+          pushToast({ type: 'error', title: 'Mode hemat aktif', detail: budgetGuardMessage });
+        }
+        return;
+      }
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -403,11 +746,17 @@ export function useAssistantAi({
         }
       }
     },
-    [config, activeConfig, providers, changesSummary, workspaceFiles, messages, pushToast]
+    [config, activeConfig, providers, changesSummary, workspaceFiles, messages, pushToast, budgetExhausted, budgetGuardMessage]
   );
 
   const runArchiveAudit = useCallback(async (): Promise<void> => {
     if (changesSummary.appliedItems.length === 0) return;
+    // GUARD BUDGET: hentikan audit berbayar bila token sesi sudah habis.
+    if (budgetExhausted) {
+      setArchiveAuditError(budgetGuardMessage);
+      pushToast({ type: 'error', title: 'Mode hemat aktif', detail: budgetGuardMessage });
+      return;
+    }
     archiveAbortRef.current?.abort();
     const controller = new AbortController();
     archiveAbortRef.current = controller;
@@ -441,7 +790,7 @@ export function useAssistantAi({
         setIsAuditingArchive(false);
       }
     }
-  }, [config, activeConfig, providers, changesSummary, workspaceFiles, messages, pushToast]);
+  }, [config, activeConfig, providers, changesSummary, workspaceFiles, messages, pushToast, budgetExhausted, budgetGuardMessage]);
 
   // Reset saat seluruh riwayat chat dibersihkan
   useEffect(() => {
@@ -449,34 +798,64 @@ export function useAssistantAi({
       setAiResponseReview(null);
       setResponseReviewError(null);
       lastAutoResponseKeyRef.current = '';
+      // Reset penghitung token agar laporan biaya tidak menumpuk antar-chat.
+      setSessionTokens(0);
+      // Thread follow-up terikat pada sesi chat — ikut dibersihkan.
+      setFollowUpMessages([]);
+      setFollowUpError(null);
+      // Cache persist review juga milik sesi chat ini — hapus dari storage.
+      try {
+        sessionStorage.removeItem(REVIEW_CACHE_KEY);
+      } catch {
+        // storage tidak tersedia
+      }
     }
     if (changesSummary.total === 0) {
       setAdvice(null);
       setError(null);
       setArchiveAudit(null);
       setArchiveAuditError(null);
+      // Laporan review hilang → thread follow-up ikut terhapus (relasinya jelas).
+      setFollowUpMessages([]);
+      setFollowUpError(null);
       lastAutoReviewKeyRef.current = '';
       lastAutoFailureKeyRef.current = '';
     }
   }, [messages.length, changesSummary.total]);
 
-  // REVIEW JAWABAN AI UTAMA OTOMATIS: membaca ringkasan jawaban (termasuk konfirmasi sebelum coding)
+  // Toast SEKALI saat budget pertama kali habis; reset bila batas dinaikkan / chat baru.
+  useEffect(() => {
+    if (budgetExhausted && !budgetWarnedRef.current) {
+      budgetWarnedRef.current = true;
+      pushToast({
+        type: 'info',
+        title: 'Mode hemat aktif',
+        detail: budgetGuardMessage,
+      });
+    }
+    if (!budgetExhausted) budgetWarnedRef.current = false;
+  }, [budgetExhausted, budgetGuardMessage, pushToast]);
+
+  // REVIEW JAWABAN AI UTAMA OTOMATIS (debounced): membaca ringkasan jawaban
+  // (termasuk konfirmasi sebelum coding) 1,5 detik setelah jawaban stabil.
   useEffect(() => {
     if (!config.autoReviewOnNewEdits) return;
     if (isMainStreaming) return;
-    if (!latestDigest) return;
+    if (budgetExhausted) return;
+    if (!debouncedLatestDigest) return;
     if (!canTestConnection || !effectiveTarget?.model) return;
     // Jika jawaban terakhir memiliki usulan edit pending, review kode yang lebih detail dijalankan oleh effect di bawah
-    if (changesSummary.pendingItems.length > 0 && latestDigest.proposedEditCount > 0) return;
+    if (changesSummary.pendingItems.length > 0 && debouncedLatestDigest.proposedEditCount > 0) return;
 
-    const respKey = `${latestDigest.messageId}:${latestDigest.originalChars}`;
+    const respKey = `${debouncedLatestDigest.messageId}:${debouncedLatestDigest.originalChars}`;
     if (respKey === lastAutoResponseKeyRef.current || isReviewingResponse) return;
     lastAutoResponseKeyRef.current = respKey;
     void runResponseReview({ silent: true });
   }, [
     config.autoReviewOnNewEdits,
     isMainStreaming,
-    latestDigest,
+    budgetExhausted,
+    debouncedLatestDigest,
     canTestConnection,
     effectiveTarget?.model,
     changesSummary.pendingItems.length,
@@ -484,14 +863,16 @@ export function useAssistantAi({
     runResponseReview,
   ]);
 
-  // REVIEW AI OTOMATIS: berjalan begitu AI utama selesai streaming dan ada perubahan belum diterapkan
+  // REVIEW AI OTOMATIS (debounced): dipicu 1,5 detik setelah antrean pending berhenti berubah,
+  // sehingga aksi batch (terapkan/tolak beberapa file beruntun) hanya memicu SATU review.
   useEffect(() => {
     if (!config.autoReviewOnNewEdits) return;
     if (isMainStreaming) return;
+    if (budgetExhausted) return;
     if (!canTestConnection || !effectiveTarget?.model) return;
-    if (changesSummary.pendingItems.length === 0) return;
+    if (debouncedPendingItems.length === 0) return;
 
-    const reviewKey = changesSummary.pendingItems
+    const reviewKey = debouncedPendingItems
       .map((i) => `${i.edit.id}:${i.edit.path}:${i.edit.action}`)
       .join('|');
     if (reviewKey === lastAutoReviewKeyRef.current || isAnalyzing) return;
@@ -500,22 +881,24 @@ export function useAssistantAi({
   }, [
     config.autoReviewOnNewEdits,
     isMainStreaming,
+    budgetExhausted,
     canTestConnection,
     effectiveTarget?.model,
-    changesSummary.pendingItems,
+    debouncedPendingItems,
     isAnalyzing,
     runAnalysis,
   ]);
 
-  // Opsional: analisis ulang otomatis saat ada file gagal diterapkan
+  // Opsional: analisis ulang otomatis (debounced) saat ada file gagal diterapkan
   useEffect(() => {
     if (!config.autoAnalyzeOnFailure) return;
-    if (isMainStreaming || !canTestConnection || !effectiveTarget?.model) return;
-    if (changesSummary.failedItems.length === 0) {
+    if (isMainStreaming || budgetExhausted) return;
+    if (!canTestConnection || !effectiveTarget?.model) return;
+    if (debouncedFailedItems.length === 0) {
       lastAutoFailureKeyRef.current = '';
       return;
     }
-    const key = changesSummary.failedItems
+    const key = debouncedFailedItems
       .map((i) => `${i.edit.id}:${i.status}:${i.edit.failedPatchCount ?? 0}`)
       .join('|');
     if (key === lastAutoFailureKeyRef.current || isAnalyzing) return;
@@ -524,17 +907,193 @@ export function useAssistantAi({
   }, [
     config.autoAnalyzeOnFailure,
     isMainStreaming,
+    budgetExhausted,
     canTestConnection,
     effectiveTarget?.model,
-    changesSummary.failedItems,
+    debouncedFailedItems,
     isAnalyzing,
     runAnalysis,
   ]);
+
+  // ===== AUTO-PILOT 1: respons AI utama terpotong → otomatis "Lanjutkan" =====
+  useEffect(() => {
+    if (!config.autoPilot || isMainStreaming || budgetExhausted) return;
+    const m = debouncedLastAssistant;
+    if (!m || m.role !== 'assistant' || m.error || !m.truncated) return;
+    if (autoContinuedMsgIdRef.current === m.id) return;
+    if (autoPilotActionsUsed >= AUTO_PILOT_MAX_ACTIONS) {
+      if (!autoPilotWarnedRef.current) {
+        autoPilotWarnedRef.current = true;
+        pushToast({
+          type: 'info',
+          title: 'Auto-Pilot mencapai batas aksi',
+          detail: `Maksimal ${AUTO_PILOT_MAX_ACTIONS} aksi otomatis per sesi chat — lanjutkan manual bila perlu.`,
+        });
+      }
+      return;
+    }
+    autoContinuedMsgIdRef.current = m.id;
+    setAutoPilotActionsUsed((u) => u + 1);
+    pushToast({
+      type: 'info',
+      title: 'Auto-Pilot: melanjutkan respons terpotong',
+      detail: 'AI utama berhenti di tengah jawaban — tombol Lanjutkan ditekan otomatis.',
+    });
+    void onContinueMessage(m.id);
+  }, [
+    config.autoPilot,
+    isMainStreaming,
+    budgetExhausted,
+    debouncedLastAssistant,
+    autoPilotActionsUsed,
+    onContinueMessage,
+    pushToast,
+  ]);
+
+  // ===== AUTO-PILOT 2: patch gagal (blok <search> tidak cocok) → minta AI utama memperbaiki =====
+  // Hanya SATU file per siklus; setelah streaming perbaikan selesai, efek mengevaluasi
+  // sisa kegagalan lagi — antrean perbaikan berjalan sendiri hingga tuntas.
+  useEffect(() => {
+    if (!config.autoPilot || isMainStreaming || budgetExhausted) return;
+    if (debouncedFailedItems.length === 0) {
+      autoFixKeyRef.current = '';
+      return;
+    }
+    if (autoPilotActionsUsed >= AUTO_PILOT_MAX_ACTIONS) return;
+    const key = debouncedFailedItems
+      .map((i) => `${i.edit.id}:${i.edit.failedPatchCount ?? 0}`)
+      .join('|');
+    if (key === autoFixKeyRef.current) return;
+    autoFixKeyRef.current = key;
+    const target = debouncedFailedItems[0];
+    setAutoPilotActionsUsed((u) => u + 1);
+    pushToast({
+      type: 'info',
+      title: `Auto-Pilot: memperbaiki ${target.edit.path}`,
+      detail: 'Blok patch tidak cocok — AI utama diminta membuat ulang patch-nya.',
+    });
+    onRequestAiFixMultiplePatches(target.edit);
+  }, [
+    config.autoPilot,
+    isMainStreaming,
+    budgetExhausted,
+    debouncedFailedItems,
+    autoPilotActionsUsed,
+    onRequestAiFixMultiplePatches,
+    pushToast,
+  ]);
+
+  // ===== AUTO-PILOT 3: AI utama meminta file → popup ke user =====
+  // TIDAK di-auto-approve: keputusan melampirkan file tetap milik user
+  // (tombol "Oke, Baca/Lacak..." pada pesan chat sudah tersedia).
+  const autoPilotPendingAction = useMemo(
+    () =>
+      debouncedLastAssistant
+        ? detectPendingAiAction(debouncedLastAssistant, workspaceFiles)
+        : null,
+    [debouncedLastAssistant, workspaceFiles]
+  );
+  useEffect(() => {
+    if (!config.autoPilot) return;
+    if (!autoPilotPendingAction) return;
+    if (autoPilotPendingAction.kind !== 'read_files' && autoPilotPendingAction.kind !== 'trace_files') {
+      return;
+    }
+    const msgId = debouncedLastAssistant?.id;
+    if (!msgId || fileAskNotifiedRef.current === msgId) return;
+    fileAskNotifiedRef.current = msgId;
+    pushToast({
+      type: 'info',
+      title: 'AI utama membutuhkan file untuk menyelesaikan tugas',
+      detail:
+        `${autoPilotPendingAction.headline} ${autoPilotPendingAction.targetFiles.join(', ')} — ` +
+        `klik tombol "${autoPilotPendingAction.buttonLabel}" pada pesan chat.`,
+    });
+  }, [config.autoPilot, autoPilotPendingAction, debouncedLastAssistant, pushToast]);
+
+  // ===== AUTO-PILOT 4: tugas selesai (tidak ada pending/gagal) → ide saran lanjutan =====
+  // Sekali per siklus antrean; hasilnya tampil sebagai kartu ide di panel Asisten.
+  useEffect(() => {
+    if (!config.autoPilot || isMainStreaming || budgetExhausted) return;
+    const s = changesSummary;
+    if (s.total === 0 || s.pendingItems.length > 0 || s.failedItems.length > 0) {
+      ideasDoneKeyRef.current = '';
+      return;
+    }
+    const key = s.appliedItems.map((i) => i.edit.id).join('|');
+    if (!key || key === ideasDoneKeyRef.current) return;
+    ideasDoneKeyRef.current = key;
+    void (async () => {
+      try {
+        const res = await runAssistantFollowUp({
+          assistantConfig: config,
+          activeConfig,
+          providers,
+          question:
+            'Seluruh perubahan file pada tugas ini sudah selesai diterapkan. ' +
+            'Beri TIGA ide pengembangan lanjutan yang paling bernilai untuk melengkapi aplikasi ini. ' +
+            'Jawab HANYA tiga baris, masing-masing diawali "- ".',
+          advice,
+          digest: latestDigest,
+          history: [],
+          queueStats: {
+            total: s.total,
+            pending: s.pendingItems.length,
+            failed: s.failedItems.length,
+            applied: s.appliedItems.length,
+            rejected: s.rejectedCount,
+          },
+        });
+        if (res.totalTokens && res.totalTokens > 0) {
+          setSessionTokens((prev) => prev + (res.totalTokens || 0));
+        }
+        const ideas = res.content
+          .split('\n')
+          .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+          .filter((l) => l.length > 8 && !/^PROMPT:/i.test(l))
+          .slice(0, 3);
+        if (ideas.length > 0) {
+          setAutoPilotIdeas(ideas);
+          pushToast({
+            type: 'success',
+            title: 'Auto-Pilot: tugas selesai',
+            detail: `${ideas.length} ide lanjutan tersedia di panel Asisten.`,
+          });
+        }
+      } catch {
+        // Ide bersifat bonus — kegagalan diabaikan tanpa mengganggu user.
+      }
+    })();
+  }, [
+    config.autoPilot,
+    config,
+    activeConfig,
+    providers,
+    isMainStreaming,
+    budgetExhausted,
+    changesSummary,
+    advice,
+    latestDigest,
+    pushToast,
+  ]);
+
+  // Batalkan semua request yang masih berjalan saat komponen di-unmount
+  // agar tidak ada setState pada komponen mati.
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      archiveAbortRef.current?.abort();
+      responseAbortRef.current?.abort();
+      followUpAbortRef.current?.abort();
+    },
+    []
+  );
 
   return {
     config,
     updateConfig,
     models,
+    lintFindings,
     keyInfo,
     isLoadingModels,
     loadModels,
@@ -561,7 +1120,19 @@ export function useAssistantAi({
     archiveAuditError,
     runArchiveAudit,
     clearArchiveAudit,
+    followUpMessages,
+    isAskingFollowUp,
+    followUpError,
+    askFollowUp,
+    stopFollowUp,
+    clearFollowUps,
+    autoPilotActionsUsed,
+    autoPilotIdeas,
+    clearAutoPilotIdeas,
     sessionTokens,
+    maxSessionTokens,
+    budgetExhausted,
+    updateBudgetCap,
     effectiveTarget,
   };
 }

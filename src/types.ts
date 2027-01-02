@@ -171,6 +171,9 @@ export interface AssistantAiConfig {
   autoAnalyzeOnFailure: boolean;
   /** True secara default: review AI berjalan otomatis begitu AI utama selesai mengusulkan file baru. */
   autoReviewOnNewEdits: boolean;
+  /** AUTO-PILOT: asisten boleh menjalankan aksi otomatis (lanjutkan respons terpotong,
+   *  perbaiki patch gagal, notifikasi permintaan file, dan ide saran saat tugas selesai). */
+  autoPilot?: boolean;
 }
 
 export type AssistantAlignmentStatus = 'on_track' | 'partial_drift' | 'hallucinating';
@@ -245,6 +248,17 @@ export interface AssistantResponseReview {
   model: string;
   totalTokens?: number;
   analyzedAt: number;
+}
+
+export interface AssistantFollowUpMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: number;
+  /** Order item antrean yang sedang ditanya (opsional, untuk konteks). */
+  itemOrder?: number;
+  model?: string;
+  totalTokens?: number;
 }
 
 export interface GitHubUser {

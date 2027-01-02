@@ -23,6 +23,7 @@ import {
   isHeavyOrBoilerplateFile,
 } from '../lib/api';
 import { applyPatchBlocksToContent } from '../lib/fileParser';
+import { isSensitivePath } from '../lib/assistantLint';
 import type { PushToastFn } from './useToasts';
 
 export interface UseWorkspaceFilesOptions {
@@ -227,7 +228,8 @@ export function useWorkspaceFiles({
 
   const applyEditToWorkspace = useCallback(
     (
-      edit: ProposedFileEdit
+      edit: ProposedFileEdit,
+      opts?: { bypassSensitiveGuard?: boolean }
     ): {
       ok: boolean;
       error?: string;
@@ -236,6 +238,18 @@ export function useWorkspaceFiles({
       failedBlocks?: FailedPatchBlockInfo[];
     } => {
       const current = filesRef.current;
+
+      // GUARDRAIL file sensitif (server/**, .env*, package.json, lockfile):
+      // blokir penerapan langsung; hanya bisa dilewati lewat modal konfirmasi
+      // eksplisit di App (bypassSensitiveGuard: true).
+      if (!opts?.bypassSensitiveGuard && isSensitivePath(edit.path)) {
+        return {
+          ok: false,
+          error:
+            `GUARDRAIL: "${edit.path}" adalah file sensitif (server/.env/package.json/lockfile). ` +
+            'Buka pratinjau diff lalu konfirmasi secara eksplisit untuk menerapkannya.',
+        };
+      }
 
       if (edit.action === 'delete') {
         const target = current.find((f) => f.path === edit.path);
@@ -301,6 +315,33 @@ export function useWorkspaceFiles({
     [commitFiles]
   );
 
+  /**
+   * Undo arsip: kembalikan file ke kondisi SEBELUM usulan AI diterapkan.
+   * - File baru buatan AI (baseContent === null) → dihapus kembali dari workspace.
+   * - File lama → konten dikembalikan ke baseContent (sekaligus dibatalkan status terhapus bila ada).
+   */
+  const undoAppliedEdit = useCallback(
+    (edit: ProposedFileEdit): void => {
+      const current = filesRef.current;
+      const target = current.find((f) => f.path === edit.path);
+      if (!target) return;
+
+      if (target.baseContent === null) {
+        commitFiles(current.filter((f) => f.path !== edit.path));
+        setAttachedPaths((prev) => prev.filter((p) => p !== edit.path));
+        setActiveFilePath((prev) => (prev === edit.path ? null : prev));
+        return;
+      }
+
+      commitFiles(
+        current.map((f) =>
+          f.path === edit.path ? { ...f, content: f.baseContent ?? '', deleted: false } : f
+        )
+      );
+    },
+    [commitFiles]
+  );
+
   const applyPulledWorkspace = useCallback(
     (pulledFiles: WorkspaceFile[], defaultPick: string | null): void => {
       commitFiles(pulledFiles);
@@ -346,6 +387,7 @@ export function useWorkspaceFiles({
     handleDeleteFile,
     handleRevertFile,
     applyEditToWorkspace,
+    undoAppliedEdit,
     applyPulledWorkspace,
     markWorkspacePushed,
   };

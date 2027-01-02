@@ -29,6 +29,7 @@ import type {
 } from '../types';
 import type { ProposedChangesSummary, TrackedProposedChange } from './changesTracker';
 import { applyPatchBlocksToContent } from './fileParser';
+import { buildLintPromptSection, isSensitivePath, runLocalAssistantLint } from './assistantLint';
 import { extractMainAiDigest, type MainAiDigest } from './assistantDigest';
 import {
   buildChatEndpointFromBase,
@@ -262,8 +263,11 @@ function buildCompactReviewPrompt(
     const errPart = item.edit.applyError
       ? ` | err="${item.edit.applyError.replace(/\s+/g, ' ').slice(0, 140)}"`
       : '';
+    const guardrail = isSensitivePath(item.edit.path)
+      ? ' [GUARDRAIL: FILE SENSITIF — server/.env/dependensi, WAJIB konfirmasi eksplisit user]'
+      : '';
     lines.push(
-      `#${item.order} [${item.status}] ${item.edit.action} ${item.edit.path}${errPart}`
+      `#${item.order} [${item.status}] ${item.edit.action} ${item.edit.path}${guardrail}${errPart}`
     );
     if (item.status !== 'rejected') {
       lines.push(`   ${summarizeEditSnippet(item, fileMap)}`);
@@ -273,6 +277,11 @@ function buildCompactReviewPrompt(
   const deps = buildLocalDependencyHints(summary.items, workspaceFiles);
   if (deps.length > 0) {
     lines.push('', 'RELASI IMPOR ANTAR FILE (deteksi lokal):', ...deps);
+  }
+
+  const lintLines = buildLintPromptSection(runLocalAssistantLint(summary.items, workspaceFiles));
+  if (lintLines.length > 0) {
+    lines.push('', ...lintLines);
   }
 
   return lines.join('\n');
@@ -460,6 +469,7 @@ export async function runAssistantAiAnalysis(opts: {
     '3. Cek apakah AI koding utama melenceng atau berhalusinasi (misal: klaim selesai padahal kode kurang, menyentuh file tak relevan, impor/file fiktif, atau PRE-CHECK LOKAL GAGAL). Isi alignmentStatus: "on_track" | "partial_drift" | "hallucinating" dan beri peringatan jujur di hallucinationWarning bila tidak on_track.',
     '4. Untuk tiap file aktif (belum diterapkan / gagal), beri verdict: "approve" (aman disetujui), "review" (perlu dicek user), atau "reject" (tolak/minta perbaiki), plus risk dan tip singkat <=18 kata.',
     '5. Tentukan recommendedOrder (file tipe/helper/hook lebih dulu sebelum komponen UI).',
+    '6. File bertanda [GUARDRAIL] adalah file sensitif (server/.env/package.json/lockfile): JANGAN beri verdict "approve" — gunakan "review" atau "reject" dan jelaskan risikonya. Temuan LINT LOKAL ber-severity ERROR hampir pasti berarti "reject".',
     'Balas HANYA dalam JSON valid bahasa Indonesia:',
     '{"workSummary":"...","impactSummary":"...","planProgressPct":60,"planProgressNote":"...","alignmentStatus":"on_track|partial_drift|hallucinating","hallucinationWarning":"","recommendedOrder":[1,2],"nextFocusOrder":1,"nextReason":"...","nextAction":"apply|fix_ai|fix_all|apply_all","items":[{"order":1,"verdict":"approve|review|reject","risk":"low|medium|high","tip":"..."}]}',
   ].join('\n');
@@ -726,6 +736,123 @@ export async function runAssistantResponseReview(opts: {
     model: result.model || target.model,
     totalTokens: result.usage?.totalTokens,
     analyzedAt: Date.now(),
+  };
+}
+
+export interface AssistantFollowUpTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AssistantFollowUpResult {
+  content: string;
+  model: string;
+  totalTokens?: number;
+}
+
+/**
+ * Tanya-jawab follow-up di dalam Laporan Review AI: user bertanya "kenapa #4
+ * ditolak?" atau minta perbaikan — asisten MENJELASKAN (bukan menulis kode).
+ * Konteks dikirim hemat: laporan review terakhir + digest jawaban utama +
+ * maksimal 6 giliran percakapan sebelumnya. Bukan JSON — jawaban teks biasa;
+ * jika user minta perbaikan, asisten mengakhiri dengan baris "PROMPT: ..."
+ * yang bisa dikirim user ke chat utama lewat satu klik.
+ */
+export async function runAssistantFollowUp(opts: {
+  assistantConfig: AssistantAiConfig;
+  activeConfig: OpenRouterConfig;
+  providers: AIProviderConfig[];
+  question: string;
+  itemOrder?: number;
+  advice: AssistantAiAdvice | null;
+  digest: MainAiDigest | null;
+  history: AssistantFollowUpTurn[];
+  queueStats: { total: number; pending: number; failed: number; applied: number; rejected: number };
+  signal?: AbortSignal;
+}): Promise<AssistantFollowUpResult> {
+  const target = resolveAssistantTarget(opts.assistantConfig, opts.activeConfig, opts.providers);
+  if (!target.endpoint) throw new Error('Endpoint Asisten AI belum diisi.');
+  if (!target.model) throw new Error('Model Asisten AI belum ditentukan.');
+
+  const q = opts.queueStats;
+  const lines: string[] = [
+    `STATUS ANTREAN: total=${q.total}, menunggu=${q.pending}, gagal=${q.failed}, diterapkan=${q.applied}, ditolak=${q.rejected}`,
+  ];
+
+  if (opts.advice) {
+    lines.push(
+      '',
+      'LAPORAN REVIEW TERAKHIR:',
+      `- Ringkasan: ${opts.advice.workSummary}`,
+      `- Dampak: ${opts.advice.impactSummary}`,
+      `- Progres rencana: ${opts.advice.planProgressPct}% (${opts.advice.planProgressNote})`,
+      `- Status: ${opts.advice.alignmentStatus}${
+        opts.advice.hallucinationWarning ? ` — ${opts.advice.hallucinationWarning}` : ''
+      }`,
+      `- Langkah berikutnya: ${opts.advice.nextReason}`
+    );
+    if (opts.advice.items.length > 0) {
+      lines.push('Verdict per file:');
+      for (const it of opts.advice.items) {
+        lines.push(`- #${it.order}: ${it.verdict} (risiko ${it.risk}) — ${it.tip}`);
+      }
+    }
+  }
+
+  if (opts.digest) {
+    lines.push('', 'RINGKASAN JAWABAN AI UTAMA TERAKHIR:', opts.digest.compactText.slice(0, 900));
+  }
+
+  if (opts.itemOrder != null) {
+    lines.push('', `FOKUS PERTANYAAN: item #${opts.itemOrder} — jawab langsung tentang item ini.`);
+  }
+
+  if (opts.history.length > 0) {
+    lines.push('', 'RIWAYAT TANYA-JAWAB SEBELUMNYA (maks 6 giliran terakhir):');
+    for (const t of opts.history) {
+      lines.push(
+        `${t.role === 'user' ? 'User' : 'Asisten'}: ${t.content.replace(/\s+/g, ' ').slice(0, 240)}`
+      );
+    }
+  }
+
+  lines.push('', `PERTANYAAN USER: ${opts.question}`);
+
+  const systemPrompt = [
+    'Anda adalah Asisten Koding (reviewer) yang menjawab pertanyaan user tentang laporan review, verdict per file, dan hasil kerja AI koding utama.',
+    'Aturan WAJIB:',
+    '1. Jawab dalam bahasa Indonesia, maksimal 120 kata, padat dan langsung ke inti.',
+    '2. Peran Anda menjelaskan & menyarankan — JANGAN menghasilkan blok file/patch/kode besar; menulis kode adalah tugas AI koding utama.',
+    '3. Jujur: bila data tidak cukup untuk menjawab, katakan apa yang perlu user periksa (mis. buka tab Diff pada file terkait).',
+    '4. Jika user meminta perbaikan pada file tertentu, AKHIRI jawaban dengan SATU baris berformat:',
+    '   PROMPT: <perintah singkat siap dikirim ke AI koding utama, sebutkan path file & masalahnya>',
+    '   Selain untuk kasus permintaan perbaikan itu, JANGAN menulis baris PROMPT:.',
+  ].join('\n');
+
+  const result = await sendOpenRouterPayload(
+    target.apiKey,
+    target.endpoint,
+    {
+      model: target.model,
+      stream: false,
+      temperature: 0.3,
+      max_tokens: 400,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: lines.join('\n') },
+      ],
+    },
+    target.customHeaders,
+    { onChunk: () => {}, signal: opts.signal },
+    target.secretEnvName,
+    target.providerId,
+    45
+  );
+
+  return {
+    content: result.content.trim(),
+    model: result.model || target.model,
+    totalTokens: result.usage?.totalTokens,
   };
 }
 

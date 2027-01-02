@@ -10,7 +10,8 @@
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AIProviderConfig, SettingsTab } from './types';
+import type { AIProviderConfig, ProposedFileEdit, SettingsTab } from './types';
+import { isSensitivePath } from './lib/assistantLint';
 import {
   buildOpenRouterPayload,
   computeContextUsage,
@@ -43,6 +44,7 @@ import type { AssistantAiPanelBinding } from './components/ChangesAssistantPanel
 import { TopBar } from './components/layout/TopBar';
 import { ToastStack } from './components/common/ToastStack';
 import { ConfirmSaveSheetModal } from './components/modals/ConfirmSaveSheetModal';
+import { SensitiveApplyConfirmModal } from './components/modals/SensitiveApplyConfirmModal';
 import { DriveConfirmModal } from './components/modals/DriveConfirmModal';
 import { FileTreePanel } from './components/FileTreePanel';
 import { ChatPanel } from './components/ChatPanel';
@@ -70,6 +72,8 @@ export default function App() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [rightTab, setRightTab] = useState<RightPanelTab>('editor');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // GUARDRAIL: usulan edit pada file sensitif menunggu konfirmasi dua lapis di sini.
+  const [sensitivePendingEdit, setSensitivePendingEdit] = useState<ProposedFileEdit | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('openrouter');
   const [engineSubTab, setEngineSubTab] = useState<EngineSubTab>('coding');
 
@@ -157,6 +161,13 @@ export default function App() {
     isMainStreaming: chat.isStreaming,
     workspaceFiles: workspace.files,
     pushToast,
+    // AUTO-PILOT: aksi otomatis memakai handler chat utama yang sama dengan tombol manual.
+    onContinueMessage: (messageId: string) => {
+      void chat.handleContinueMessage(messageId);
+    },
+    onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => {
+      chat.handleRequestAiFixMultiplePatches(edit);
+    },
   });
 
   const assistantAiPanelBinding = useMemo<AssistantAiPanelBinding>(
@@ -166,6 +177,7 @@ export default function App() {
       providers: provState.providers,
       configuredSecrets: provState.configuredSecrets,
       models: assistantAi.models,
+      lintFindings: assistantAi.lintFindings,
       keyInfo: assistantAi.keyInfo,
       isLoadingModels: assistantAi.isLoadingModels,
       onLoadModels: () => {
@@ -202,6 +214,20 @@ export default function App() {
       },
       onClearArchiveAudit: assistantAi.clearArchiveAudit,
       sessionTokens: assistantAi.sessionTokens,
+      maxSessionTokens: assistantAi.maxSessionTokens,
+      budgetExhausted: assistantAi.budgetExhausted,
+      updateBudgetCap: assistantAi.updateBudgetCap,
+      followUpMessages: assistantAi.followUpMessages,
+      isAskingFollowUp: assistantAi.isAskingFollowUp,
+      followUpError: assistantAi.followUpError,
+      onAskFollowUp: (question: string, itemOrder?: number) => {
+        void assistantAi.askFollowUp(question, itemOrder);
+      },
+      onStopFollowUp: assistantAi.stopFollowUp,
+      onClearFollowUps: assistantAi.clearFollowUps,
+      autoPilotActionsUsed: assistantAi.autoPilotActionsUsed,
+      autoPilotIdeas: assistantAi.autoPilotIdeas,
+      onClearAutoPilotIdeas: assistantAi.clearAutoPilotIdeas,
       effectiveLabel: assistantAi.effectiveTarget?.label || 'Belum dikonfigurasi',
       effectiveModel: assistantAi.effectiveTarget?.model || '',
       onOpenEngineSettings: auth.isAdmin ? handleOpenAssistantEngineSettings : undefined,
@@ -212,6 +238,7 @@ export default function App() {
       provState.providers,
       provState.configuredSecrets,
       assistantAi.models,
+      assistantAi.lintFindings,
       assistantAi.keyInfo,
       assistantAi.isLoadingModels,
       assistantAi.loadModels,
@@ -238,6 +265,18 @@ export default function App() {
       assistantAi.runArchiveAudit,
       assistantAi.clearArchiveAudit,
       assistantAi.sessionTokens,
+      assistantAi.maxSessionTokens,
+      assistantAi.budgetExhausted,
+      assistantAi.updateBudgetCap,
+      assistantAi.followUpMessages,
+      assistantAi.isAskingFollowUp,
+      assistantAi.followUpError,
+      assistantAi.askFollowUp,
+      assistantAi.stopFollowUp,
+      assistantAi.clearFollowUps,
+      assistantAi.autoPilotActionsUsed,
+      assistantAi.autoPilotIdeas,
+      assistantAi.clearAutoPilotIdeas,
       assistantAi.effectiveTarget,
       auth.isAdmin,
       handleOpenAssistantEngineSettings,
@@ -280,8 +319,49 @@ export default function App() {
     );
   }, [workspace.handleActivateLightweightSandbox, provState.setConfig]);
 
+  // FOLLOW-UP: prompt hasil tanya-jawab asisten dimasukkan ke kotak chat utama.
+  // Dikunci saat streaming lewat UI; di sini cukup mengisi input.
+  const handleSendPromptToMainChat = useCallback(
+    (prompt: string) => {
+      chat.setChatInput(prompt);
+      pushToast({
+        type: 'info',
+        title: 'Prompt dimasukkan ke kotak chat',
+        detail: 'Periksa lalu kirim ke AI koding utama.',
+      });
+    },
+    [chat.setChatInput, pushToast]
+  );
+
+  // UNDO ARSIP: kembalikan isi file ke baseContent (file baru dihapus lagi),
+  // lalu tandai usulan sebagai belum diterapkan agar kembali muncul di antrean
+  // (status gagal dengan pesan undo → tombol "Coba Lagi" tersedia).
+  const handleUndoAppliedEdit = useCallback(
+    (edit: ProposedFileEdit) => {
+      workspace.undoAppliedEdit(edit);
+      chat.syncProposedEditResult(edit.id, {
+        ok: false,
+        error: 'Dibatalkan (undo arsip) — file dikembalikan ke kondisi sebelumnya.',
+        appliedPatches: 0,
+        failedPatches: edit.action === 'patch' ? edit.patches?.length || 1 : 0,
+        failedBlocks: [],
+      });
+      pushToast({
+        type: 'info',
+        title: `Perubahan pada ${edit.path} dibatalkan`,
+        detail: 'File dikembalikan ke kondisi sebelum diterapkan. Usulan kembali ke antrean.',
+      });
+    },
+    [workspace.undoAppliedEdit, chat.syncProposedEditResult, pushToast]
+  );
+
   const handleApplyPreviewEdit = useCallback(
     (edit: Parameters<typeof workspace.applyEditToWorkspace>[0]) => {
+      // GUARDRAIL dua lapis: file sensitif wajib melewati modal konfirmasi dulu.
+      if (isSensitivePath(edit.path)) {
+        setSensitivePendingEdit(edit);
+        return;
+      }
       const res = workspace.applyEditToWorkspace(edit);
       chat.syncProposedEditResult(edit.id, res);
       if (!res.ok) {
@@ -415,6 +495,12 @@ export default function App() {
     config: provState.config,
     activeProviderId: provState.activeProviderId,
     activeConfigHasAuth: provState.activeConfigHasAuth,
+    // D.14: ringkasan kerja Asisten menjadi konteks draf commit message.
+    assistantReviewSummary: assistantAi.advice
+      ? `${assistantAi.advice.workSummary}${
+          assistantAi.advice.impactSummary ? ` — ${assistantAi.advice.impactSummary}` : ''
+        }`
+      : null,
     changes: workspace.changes,
     files: workspace.files,
     applyPulledWorkspace: workspace.applyPulledWorkspace,
@@ -930,6 +1016,8 @@ export default function App() {
                 onPreviewTrackedEdit={chat.handlePreviewProposedEdit}
                 onApprovePendingAction={chat.handleApprovePendingAction}
                 onJumpToChatEdit={handleJumpToChatEdit}
+                onUndoAppliedEdit={handleUndoAppliedEdit}
+                onSendPromptToMainChat={handleSendPromptToMainChat}
                 isStreaming={chat.isStreaming}
                 isAttached={
                   workspace.activeFilePath
@@ -1047,6 +1135,33 @@ export default function App() {
           onSave={provState.handleSaveProvider}
         />
       )}
+
+      {/* GUARDRAIL: konfirmasi dua lapis untuk file sensitif (server/.env/package.json/lockfile) */}
+      <SensitiveApplyConfirmModal
+        edit={sensitivePendingEdit}
+        onCancel={() => setSensitivePendingEdit(null)}
+        onConfirm={() => {
+          if (!sensitivePendingEdit) return;
+          const edit = sensitivePendingEdit;
+          setSensitivePendingEdit(null);
+          const res = workspace.applyEditToWorkspace(edit, { bypassSensitiveGuard: true });
+          chat.syncProposedEditResult(edit.id, res);
+          if (!res.ok) {
+            pushToast({
+              type: 'error',
+              title: `Gagal menerapkan ke ${edit.path}`,
+              detail: res.error || 'Blok patch tidak cocok dengan isi file.',
+            });
+          } else {
+            workspace.setPreviewEdit(null);
+            pushToast({
+              type: 'success',
+              title: `Perubahan sensitif diterapkan ke ${edit.path}`,
+              detail: 'Diterapkan setelah konfirmasi eksplisit Anda.',
+            });
+          }
+        }}
+      />
 
       <ConfirmSaveSheetModal
         target={provState.confirmSaveSheet}

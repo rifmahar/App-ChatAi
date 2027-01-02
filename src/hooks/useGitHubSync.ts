@@ -39,6 +39,8 @@ export interface UseGitHubSyncOptions {
   config: OpenRouterConfig;
   activeProviderId: string;
   activeConfigHasAuth: boolean;
+  /** Konteks dari Laporan Review Asisten Koding (workSummary + impactSummary) — opsional. */
+  assistantReviewSummary?: string | null;
   changes: FileChangeSummary[];
   files: WorkspaceFile[];
   applyPulledWorkspace: (pulledFiles: WorkspaceFile[], defaultPick: string | null) => void;
@@ -52,6 +54,7 @@ export function useGitHubSync({
   config,
   activeProviderId,
   activeConfigHasAuth,
+  assistantReviewSummary,
   changes,
   files,
   applyPulledWorkspace,
@@ -693,6 +696,9 @@ export function useGitHubSync({
       const summaryLines = changes
         .map((c) => `${c.status.toUpperCase()} ${c.path} (+${c.additions} -${c.deletions})`)
         .join('\n');
+      // D.14: konteks dari Asisten Koding membuat draf commit memahami TUJUAN
+      // perubahan (workSummary/impactSummary), bukan hanya daftar file berubah.
+      const assistantContext = assistantReviewSummary?.trim();
       const payload = {
         model: config.model || 'google/gemini-2.5-flash',
         temperature: 0.2,
@@ -704,7 +710,12 @@ export function useGitHubSync({
             content:
               'Buat satu baris pesan commit Git bergaya Conventional Commits dalam bahasa Indonesia. Tanpa tanda kutip atau penjelasan tambahan.',
           },
-          { role: 'user', content: `Ringkasan perubahan:\n${summaryLines}` },
+          {
+            role: 'user',
+            content: `Ringkasan perubahan:\n${summaryLines}${
+              assistantContext ? `\n\nKonteks tujuan perubahan (dari Asisten Review):\n${assistantContext}` : ''
+            }`,
+          },
         ],
       };
       const result = await sendOpenRouterPayload(

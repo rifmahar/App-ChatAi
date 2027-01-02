@@ -39,6 +39,10 @@ interface EditorAndDiffPanelProps {
   onPreviewTrackedEdit: (edit: ProposedFileEdit) => void;
   onApprovePendingAction?: (prompt: string, targetFiles: string[]) => void;
   onJumpToChatEdit?: (msgId: string, editId: string) => void;
+  /** Undo arsip: kembalikan file ke kondisi sebelum perubahan AI diterapkan. */
+  onUndoAppliedEdit?: (edit: ProposedFileEdit) => void;
+  /** Kirim prompt hasil tanya-jawab asisten ke kotak chat utama. */
+  onSendPromptToMainChat?: (prompt: string) => void;
   isStreaming: boolean;
   isAttached: boolean;
   onToggleAttach: (path: string) => void;
@@ -244,6 +248,8 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
           onRequestAiFixMultiplePatches={props.onRequestAiFixMultiplePatches}
           onApprovePendingAction={props.onApprovePendingAction}
           onJumpToChatEdit={props.onJumpToChatEdit}
+          onUndoAppliedEdit={props.onUndoAppliedEdit}
+          onSendPromptToMainChat={props.onSendPromptToMainChat}
         />
       )}
 

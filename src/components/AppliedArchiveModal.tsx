@@ -3,6 +3,7 @@
  * Menjaga panel Perubahan tetap ringkas, sekaligus memberi tombol untuk menganalisa
  * hasil perbaikan terapan dengan Asisten Koding AI.
  */
+import { useEffect } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -11,6 +12,7 @@ import {
   Loader2,
   MessageSquare,
   Sparkles,
+  Undo2,
   X,
 } from 'lucide-react';
 import type {
@@ -32,6 +34,8 @@ interface AppliedArchiveModalProps {
   effectiveModelLabel: string;
   onPreviewEdit: (edit: ProposedFileEdit) => void;
   onJumpToChatEdit?: (msgId: string, editId: string) => void;
+  /** Undo arsip: kembalikan file ke kondisi sebelum perubahan diterapkan. */
+  onUndoItem?: (item: TrackedProposedChange) => void;
 }
 
 const ALIGNMENT_META: Record<
@@ -67,7 +71,19 @@ export function AppliedArchiveModal({
   effectiveModelLabel,
   onPreviewEdit,
   onJumpToChatEdit,
+  onUndoItem,
 }: AppliedArchiveModalProps) {
+  // Aksesibilitas keyboard (3.13): Escape menutup modal. Hook harus sebelum
+  // early-return `if (!open)` agar urutan hooks tetap konsisten.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
@@ -252,6 +268,20 @@ export function AppliedArchiveModal({
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {onUndoItem && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUndoItem(item);
+                          onClose();
+                        }}
+                        title="Kembalikan file ke kondisi sebelum perubahan ini diterapkan"
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-amber-600 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-400 dark:hover:bg-amber-950"
+                      >
+                        <Undo2 className="h-3 w-3" />
+                        Batalkan
+                      </button>
+                    )}
                     {onJumpToChatEdit && (
                       <button
                         type="button"
