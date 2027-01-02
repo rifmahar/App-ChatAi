@@ -256,11 +256,42 @@ export function ChatPanel(props: ChatPanelProps) {
     window.addEventListener('touchend', cleanup);
   };
 
+  // Auto-scroll pintar: lacak apakah pengguna "menempel" di dasar daftar pesan
+  // (threshold 120px). Saat pengguna scroll ke atas untuk membaca riwayat —
+  // terutama di tengah streaming — jangan paksa tarik ke bawah lagi.
+  const isPinnedToBottomRef = useRef(true);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const updatePinned = (): void => {
+      isPinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    };
+    updatePinned();
+    el.addEventListener('scroll', updatePinned, { passive: true });
+    return () => el.removeEventListener('scroll', updatePinned);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // Scroll otomatis hanya bila pengguna masih mengikuti pesan terbaru.
+    if (!isPinnedToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [props.messages, props.isStreaming]);
+</search>
+<search>
+  const triggerSend = (overrideText?: string): void => {
+    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
+    props.onSendMessage(overrideText);
+  };
+</search>
+<replace>
+  const triggerSend = (overrideText?: string): void => {
+    // Pesan baru dari pengguna selalu mengaktifkan kembali ikuti-otomatis.
+    isPinnedToBottomRef.current = true;
+    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
+    props.onSendMessage(overrideText);
+  };
 
   useEffect(() => {
     if (props.attachedPaths.length <= 4) {

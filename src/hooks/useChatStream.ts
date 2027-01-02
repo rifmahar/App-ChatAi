@@ -284,13 +284,20 @@ export function useChatStream({
     onChunk: (delta: string) => void,
     onReasoningDelta?: (delta: string) => void
   ): Promise<Awaited<ReturnType<typeof sendOpenRouterPayload>>> => {
+    // Ambil controller sekali di awal: bila streaming sudah dihentikan
+    // (abortRef.current === null), lempar error yang jelas alih-alih TypeError
+    // dari non-null assertion `abortRef.current!` di tengah alur async.
+    const controller = abortRef.current;
+    if (!controller) {
+      throw new Error('Streaming sudah dihentikan sebelum dimulai.');
+    }
     return sendOpenRouterPayload(
       config.apiKey.trim(),
       config.endpoint,
       built.payload,
       built.customHeaders,
       {
-        signal: abortRef.current!.signal,
+        signal: controller.signal,
         onReasoning: (delta) => {
           if (onReasoningDelta) {
             onReasoningDelta(delta);

@@ -10,7 +10,7 @@
  * - Setelah sukses menulis, baseline fingerprint disinkronkan dengan state ter-masking
  *   agar pembersihan apiKey dari memori tidak memicu penulisan ganda.
  */
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AIProviderConfig } from '../types';
 import type { SavedKeyMeta } from '../lib/googleSheets';
 import {
