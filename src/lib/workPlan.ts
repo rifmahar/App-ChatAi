@@ -115,7 +115,49 @@ export function isPlanComplete(plan: WorkPlan): boolean {
   return plan.steps.length > 0 && plan.steps.every((s) => s.status === 'done');
 }
 
-/** Tahap berikutnya yang masih pending (untuk popup "Mulai Tahap N"). */
+/** Tahap berikutnya yang masih pending. */
 export function nextPendingStep(plan: WorkPlan): WorkPlanStep | null {
   return plan.steps.find((s) => s.status === 'pending') || null;
+}
+
+/**
+ * Tahap berikutnya yang perlu dikerjakan = tahap pertama yang BELUM selesai
+ * (status 'active' atau 'pending'). Berbeda dari nextPendingStep: tahap pertama
+ * yang berstatus 'active' (hasil ekstraksi awal) tidak terlewati — inilah akar
+ * bug popup "Mulai Tahap N" yang selalu melompat satu tahap.
+ */
+export function nextActionableStep(plan: WorkPlan): WorkPlanStep | null {
+  return plan.steps.find((s) => s.status !== 'done') || null;
+}
+
+/**
+ * Tandai `stepNo` sebagai tahap yang sedang dikerjakan (active) TANPA mencoret
+ * tahap lain. Pencoretan (done) hanya boleh terjadi lewat markStepDone setelah
+ * tahap benar-benar selesai dikerjakan — bukan secara paksa saat tombol diklik.
+ */
+export function markStepActive(plan: WorkPlan, stepNo: number): WorkPlan {
+  return {
+    ...plan,
+    steps: plan.steps.map((s) =>
+      s.no === stepNo
+        ? { ...s, status: 'active' as const }
+        : s.status === 'done'
+          ? s
+          : { ...s, status: 'pending' as const }
+    ),
+  };
+}
+
+/** Tandai tahap `stepNo` selesai (done); tahap belum-done berikutnya menjadi active. */
+export function markStepDone(plan: WorkPlan, stepNo: number): WorkPlan {
+  const steps = plan.steps.map((s) =>
+    s.no === stepNo ? { ...s, status: 'done' as const } : s
+  );
+  const nextIdx = steps.findIndex((s) => s.status !== 'done');
+  return {
+    ...plan,
+    steps: steps.map((s, idx) =>
+      idx === nextIdx ? { ...s, status: 'active' as const } : s
+    ),
+  };
 }
