@@ -868,7 +868,20 @@ export function ChatPanel(props: ChatPanelProps) {
                               disabled={props.isStreaming}
                               onClick={() =>
                                 triggerSend(
-                                  'Ubah blok perbaikan yang baru saja Anda tulis di atas ke format tag `<patch path="...">` (dengan `<search>` dan `<replace>`) atau `<file path="...">` yang lengkap agar muncul di panel perubahan dengan tombol Terapkan. Jangan ubah isi perbaikannya.'
+                                  [
+                                    'Konversikan seluruh perbaikan kode pada jawaban Anda tepat sebelum ini menjadi tag perubahan agar tombol Terapkan langsung muncul (JANGAN dibungkus ``` markdown):',
+                                    '',
+                                    '<patch path="path/relatif/file.ext">',
+                                    '<search>',
+                                    'baris kode asli persis dari file saat ini (tanpa "// ... existing code ...")',
+                                    '</search>',
+                                    '<replace>',
+                                    'baris kode baru yang sudah diperbaiki',
+                                    '</replace>',
+                                    '</patch>',
+                                    '',
+                                    'Atau gunakan <file path="path/relatif/file.ext">isi file lengkap tanpa disingkat</file> jika membuat file baru / menulis ulang penuh. Jangan ubah isi perbaikannya.',
+                                  ].join('\n')
                                 )
                               }
                               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500 whitespace-nowrap"

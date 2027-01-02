@@ -1,32 +1,152 @@
 import type { FailedPatchBlockInfo, PatchBlock, ProposedFileEdit } from '../types';
 
-function parsePatchBlocksFromInner(inner: string): PatchBlock[] {
-  const blocks: PatchBlock[] = [];
+function unwrapInnerCodeFence(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const trimmed = normalized.trim();
+  const fenceWrap = trimmed.match(/^(`{3,})[a-zA-Z0-9_+-]*\n([\s\S]*?)\n\1$/);
+  if (fenceWrap && !fenceWrap[2].includes(fenceWrap[1])) {
+    return fenceWrap[2];
+  }
+  return normalized;
+}
 
-  // Format A: <search ...>...</search> diikuti <replace ...>...</replace>
-  const srRegex =
-    /<search\b[^>]*>\r?\n?([\s\S]*?)\r?\n?<\/search>\s*<replace\b[^>]*>\r?\n?([\s\S]*?)\r?\n?<\/replace>/gi;
+function pairXmlTagBlocks(
+  inner: string,
+  searchNames: string[],
+  replaceNames: string[]
+): PatchBlock[] {
+  const allNames = [...searchNames, ...replaceNames];
+  const tokenRegex = new RegExp(
+    `<(${allNames.join('|')})\\b[^>]*>\\r?\\n?([\\s\\S]*?)\\r?\\n?<\\/\\1>`,
+    'gi'
+  );
+  const searchSet = new Set(searchNames.map((n) => n.toLowerCase()));
+  const blocks: PatchBlock[] = [];
+  let pendingSearch: string | null = null;
   let match: RegExpExecArray | null;
-  while ((match = srRegex.exec(inner)) !== null) {
-    blocks.push({
+
+  while ((match = tokenRegex.exec(inner)) !== null) {
+    const tagName = match[1].toLowerCase();
+    const body = match[2];
+    if (searchSet.has(tagName)) {
+      pendingSearch = body;
+    } else if (pendingSearch !== null) {
+      blocks.push({
+        search: unwrapInnerCodeFence(pendingSearch),
+        replace: unwrapInnerCodeFence(body),
+      });
+      pendingSearch = null;
+    }
+  }
+  return blocks;
+}
+
+function extractDiffHeaderPath(
+  diffText: string,
+  validWorkspacePaths?: Set<string>
+): string | null {
+  const lines = diffText.replace(/\r\n/g, '\n').split('\n').slice(0, 12);
+  for (const line of lines) {
+    const m = line.match(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+?)(?:\s|$)/);
+    if (!m) continue;
+    const raw = m[1].trim();
+    if (!raw || raw === '/dev/null') continue;
+    const resolved = resolveCandidateEditPath(raw, validWorkspacePaths, false);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function parseUnifiedDiffToPatches(diffText: string): PatchBlock[] {
+  const normalized = diffText.replace(/\r\n/g, '\n');
+  if (!/^@@\s+-\d+/m.test(normalized)) return [];
+
+  const lines = normalized.split('\n');
+  const blocks: PatchBlock[] = [];
+  let inHunk = false;
+  let searchLines: string[] = [];
+  let replaceLines: string[] = [];
+  let hasChange = false;
+
+  const flushHunk = (): void => {
+    if (!inHunk) return;
+    if (hasChange && searchLines.some((l) => l.length > 0)) {
+      blocks.push({
+        search: searchLines.join('\n'),
+        replace: replaceLines.join('\n'),
+      });
+    }
+    inHunk = false;
+    searchLines = [];
+    replaceLines = [];
+    hasChange = false;
+  };
+
+  for (const line of lines) {
+    if (/^@@\s+-\d+/.test(line)) {
+      flushHunk();
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      continue;
+    }
+    if (/^(?:diff --git|index |--- |\+\+\+ )/.test(line)) {
+      flushHunk();
+      continue;
+    }
+    if (line.startsWith('\\ No newline at end of file')) {
+      continue;
+    }
+    if (line.startsWith('-')) {
+      searchLines.push(line.slice(1));
+      hasChange = true;
+    } else if (line.startsWith('+')) {
+      replaceLines.push(line.slice(1));
+      hasChange = true;
+    } else if (line.startsWith(' ')) {
+      const ctx = line.slice(1);
+      searchLines.push(ctx);
+      replaceLines.push(ctx);
+    } else if (line === '') {
+      searchLines.push('');
+      replaceLines.push('');
+    } else {
+      flushHunk();
+    }
+  }
+  flushHunk();
+  return blocks;
+}
+
+function parsePatchBlocksFromInner(inner: string): PatchBlock[] {
+  // Format A: <search ...>...</search> diikuti <replace ...>...</replace>
+  const srBlocks = pairXmlTagBlocks(inner, ['search'], ['replace']);
+  if (srBlocks.length > 0) return srBlocks;
+
+  // Format B: tag alternatif (<old>/<new>, <find>/<replace>, <before>/<after>, <original>/<updated>)
+  const altBlocks = pairXmlTagBlocks(
+    inner,
+    ['old', 'find', 'before', 'original'],
+    ['new', 'replace', 'after', 'updated']
+  );
+  if (altBlocks.length > 0) return altBlocks;
+
+  // Format C: git-style <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE (3–12 simbol)
+  const conflictBlocks: PatchBlock[] = [];
+  const conflictRegex =
+    /<{3,12}\s*(?:SEARCH|ORIGINAL|OLD|BEFORE)[^\n]*\r?\n([\s\S]*?)\r?\n={3,12}[^\n]*\r?\n([\s\S]*?)\r?\n>{3,12}\s*(?:REPLACE|UPDATED|NEW|AFTER)[^\n]*/gi;
+  let match: RegExpExecArray | null;
+  while ((match = conflictRegex.exec(inner)) !== null) {
+    conflictBlocks.push({
       search: match[1].replace(/\r\n/g, '\n'),
       replace: match[2].replace(/\r\n/g, '\n'),
     });
   }
+  if (conflictBlocks.length > 0) return conflictBlocks;
 
-  // Format B: git-style <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE
-  if (blocks.length === 0) {
-    const conflictRegex =
-      /<<<<<<<\s*SEARCH[^\n]*\r?\n([\s\S]*?)\r?\n={3,}\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE[^\n]*/gi;
-    while ((match = conflictRegex.exec(inner)) !== null) {
-      blocks.push({
-        search: match[1].replace(/\r\n/g, '\n'),
-        replace: match[2].replace(/\r\n/g, '\n'),
-      });
-    }
-  }
-
-  return blocks;
+  // Format D: unified diff (@@ -a,b +c,d @@)
+  return parseUnifiedDiffToPatches(inner);
 }
 
 const NON_FILE_FENCE_LANGS = new Set([
@@ -52,17 +172,20 @@ const NON_FILE_FENCE_LANGS = new Set([
   'csv',
 ]);
 
-const EXAMPLE_OR_ERROR_CONTEXT_RE =
-  /(?:^|\b)(?:contoh|example|ilustrasi|misalnya|misal|alasan|teks\s*`?<search>`?|perubahan\s*`?<replace>`?|yang\s+dicari\s*\(tidak\s+ditemukan\)|sebelumnya\s*\(error\))(?:\b|$)/i;
+const ERROR_REPORT_CONTEXT_RE =
+  /(?:teks\s*`?<search>`?\s*yang\s+dicari|perubahan\s*`?<replace>`?\s*yang\s+diinginkan|yang\s+dicari\s*\(tidak\s+ditemukan\)|sebelumnya\s*\(error\)|detail\s+blok\s+patch\s+yang\s+gagal)/i;
+
+const TEMPLATE_PLACEHOLDER_PATH_RE =
+  /^(?:path\/relatif\/file\.ext|path\/to\/file\.ext|folder\/file\.ext)$/i;
 
 const CODE_PATH_EXT_RE = /\.[a-zA-Z0-9]{1,8}$/;
 
 function unwrapSingleCodeFence(body: string): string {
   const normalized = body.replace(/\r\n/g, '\n');
   const trimmed = normalized.trim();
-  const fenceWrap = trimmed.match(/^```[^\n`]*\n([\s\S]*?)\n```$/);
-  if (fenceWrap && !fenceWrap[1].includes('```')) {
-    return fenceWrap[1];
+  const fenceWrap = trimmed.match(/^(`{3,})[^\n`]*\n([\s\S]*?)\n\1$/);
+  if (fenceWrap && !fenceWrap[2].includes(fenceWrap[1])) {
+    return fenceWrap[2];
   }
   return normalized;
 }
@@ -85,6 +208,7 @@ function resolveCandidateEditPath(
   if (!CODE_PATH_EXT_RE.test(clean)) return null;
   if (/^\d+\.\d+$/.test(clean)) return null;
   if (/^https?:/i.test(clean)) return null;
+  if (TEMPLATE_PLACEHOLDER_PATH_RE.test(clean)) return null;
 
   if (validWorkspacePaths && validWorkspacePaths.size > 0) {
     const resolved = resolveValidWorkspacePath(clean, validWorkspacePaths);
@@ -103,38 +227,46 @@ function extractPathFromPrecedingLines(
 ): string | null {
   const rawLines = textBeforeFence.split('\n');
   const nonEmptyLines: string[] = [];
-  for (let i = rawLines.length - 1; i >= 0 && nonEmptyLines.length < 3; i--) {
+  for (let i = rawLines.length - 1; i >= 0 && nonEmptyLines.length < 8; i--) {
     const line = rawLines[i].trim();
     if (!line) continue;
+    if (/^(?:```|~~~|<\/(?:patch|file|edit|edit_file|patch_file|write_file|create_file|update_file)>)/i.test(line)) {
+      break;
+    }
     nonEmptyLines.push(line);
   }
   if (nonEmptyLines.length === 0) return null;
 
   for (const line of nonEmptyLines) {
-    if (EXAMPLE_OR_ERROR_CONTEXT_RE.test(line)) {
+    if (ERROR_REPORT_CONTEXT_RE.test(line)) {
       return null;
     }
 
-    // 1. Inline backticks: ### `src/App.tsx` atau **File:** `src/App.tsx`
+    // 1. Inline backticks: ### `src/App.tsx` atau **File:** `server.ts`
     const backtickMatches = Array.from(line.matchAll(/`([^`\s]+\.[a-zA-Z0-9]{1,8})`/g));
     for (const m of backtickMatches) {
       const resolved = resolveCandidateEditPath(m[1], validWorkspacePaths, true);
       if (resolved) return resolved;
     }
 
-    // 2. Pola label file atau heading langsung: "### src/App.tsx", "**src/App.tsx**:", "File: src/App.tsx"
-    const labelMatch = line.match(
-      /^(?:#{1,6}\s+|\*\*|__)?(?:(?:file|berkas|path|ubah|edit|perbaiki|update|buat)\s*[:\-–—]\s*)?([\w./-]+\.[a-zA-Z0-9]{1,8})(?:\*\*|__)?\s*:?$/i
+    // 2. Pola label file atau heading langsung (boleh bernomor / bullet / catatan di akhir):
+    //    "### 1. src/App.tsx", "**server.ts**:", "File: src/App.tsx (Perbaikan)"
+    const cleanedLine = line
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^(?:\d+\.|[-*•])\s+/, '')
+      .trim();
+    const labelMatch = cleanedLine.match(
+      /^(?:\*\*|__)?(?:(?:file|berkas|path|ubah|edit|perbaiki|update|buat)\s*(?:\d+\s*)?[:\-–—]?\s*)?([\w./-]+\.[a-zA-Z0-9]{1,8})(?:\*\*|__)?(?:\s*[:\-–—(].*)?$/i
     );
     if (labelMatch) {
       const resolved = resolveCandidateEditPath(labelMatch[1], validWorkspacePaths, false);
       if (resolved) return resolved;
     }
 
-    // 3. Jika baris sangat pendek dan memuat path relatif ber-slash yang cocok di workspace
-    if (line.length <= 120) {
-      const slashTokens = line.match(/\b(?:[\w.-]+\/)+[\w.-]+\.[a-zA-Z0-9]{1,8}\b/g) || [];
-      for (const tok of slashTokens) {
+    // 3. Token path di dalam kalimat pendek (termasuk file root yg ada di workspace, mis. server.ts)
+    if (line.length <= 180) {
+      const pathTokens = line.match(/\b[\w./-]+\.[a-zA-Z0-9]{1,8}\b/g) || [];
+      for (const tok of pathTokens) {
         const resolved = resolveCandidateEditPath(tok, validWorkspacePaths, true);
         if (resolved) return resolved;
       }
@@ -148,14 +280,26 @@ function extractPathFromFirstCommentLine(
   body: string,
   validWorkspacePaths?: Set<string>
 ): string | null {
-  const firstLine = body.replace(/^\r?\n+/, '').split('\n')[0]?.trim() || '';
-  if (!firstLine) return null;
+  const lines = body.replace(/^\r?\n+/, '').split('\n').slice(0, 2);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const commentMatch = line.match(
+      /^(?:\/\/|\/\*+|#|<!--)\s*(?:(?:file|path|berkas)\s*[:\-–—]?\s*)?([\w./-]+\.[a-zA-Z0-9]{1,8})(?:\s*(?:\*\/|-->|[-–—(].*))?\s*$/i
+    );
+    if (commentMatch) {
+      const resolved = resolveCandidateEditPath(commentMatch[1], validWorkspacePaths, true);
+      if (resolved) return resolved;
+    }
+  }
+  return null;
+}
 
-  const commentMatch = firstLine.match(
-    /^(?:\/\/|\/\*+|#|<!--)\s*(?:(?:file|path)\s*:\s*)?([^\s*]+?\.[a-zA-Z0-9]{1,8})(?:\s*(?:\*\/|-->))?\s*$/i
-  );
-  if (!commentMatch) return null;
-  return resolveCandidateEditPath(commentMatch[1], validWorkspacePaths, true);
+function isInsideRanges(pos: number, ranges: Array<[number, number]>): boolean {
+  for (const [start, end] of ranges) {
+    if (pos >= start && pos < end) return true;
+  }
+  return false;
 }
 
 /**
@@ -165,7 +309,8 @@ function extractPathFromFirstCommentLine(
  * 2. <file path="..."> / <write_file path="..."> / <create_file path="..."> / <update_file path="...">
  * 3. <delete path="..." /> / <delete_file path="..." />
  * 4. Blok markdown ```lang path="src/..." atau heading/komentar path di atas/baris pertama kode
- * 5. Blok <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE di luar <patch> yang memiliki konteks path file
+ * 5. Blok <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE dan unified diff (```diff)
+ * 6. Blok <search>...</search><replace>...</replace> atau SEARCH/REPLACE mandiri di luar XML/fence
  */
 export function extractProposedEdits(
   markdown: string,
@@ -173,10 +318,12 @@ export function extractProposedEdits(
 ): ProposedFileEdit[] {
   const edits: ProposedFileEdit[] = [];
   const seenPaths = new Map<string, number>();
+  const consumedRanges: Array<[number, number]> = [];
 
   const pushOrMerge = (edit: ProposedFileEdit): void => {
     const cleanPath = normalizeCandidatePath(edit.path);
     if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\\')) return;
+    if (TEMPLATE_PLACEHOLDER_PATH_RE.test(cleanPath)) return;
     const normalized: ProposedFileEdit = { ...edit, path: cleanPath };
     const existingIdx = seenPaths.get(cleanPath);
     if (existingIdx !== undefined) {
@@ -198,41 +345,60 @@ export function extractProposedEdits(
   const makeId = (prefix: string): string =>
     `${prefix}-${Date.now()}-${edits.length}-${Math.random().toString(36).slice(2, 6)}`;
 
-  // Format 1: <patch|edit|edit_file|patch_file|replace_file path|file="...">...</...>
+  const attrNames = ['path', 'file', 'filepath', 'file_path', 'target', 'filename', 'name', 'src'];
+
+  // Format 1: <patch|edit|edit_file|patch_file|replace_file|modify_file|change ...>...</...>
   const patchTagRegex =
-    /<(patch|edit|edit_file|patch_file|replace_file)\s+([^>]+)>\r?\n?([\s\S]*?)\r?\n?<\/\1>/gi;
+    /<(patch|edit|edit_file|patch_file|replace_file|modify_file|change)(?:\s+([^>]*))?>\r?\n?([\s\S]*?)\r?\n?<\/\1>/gi;
   let match: RegExpExecArray | null;
   while ((match = patchTagRegex.exec(markdown)) !== null) {
-    const attrStr = match[2];
+    const attrStr = match[2] || '';
     const inner = match[3];
-    const rawPath =
-      parseAttrValue(attrStr, ['path', 'file', 'target', 'filename']) ||
-      attrStr.match(/\b(?:path|file|target|filename)\s*=\s*([^\s"'>]+)/i)?.[1];
-    if (!rawPath) continue;
-    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false) || rawPath;
     const patches = parsePatchBlocksFromInner(inner);
-    if (patches.length > 0) {
-      pushOrMerge({
-        id: makeId('patch'),
-        path: resolved,
-        content: '',
-        action: 'patch',
-        patches,
-      });
-    }
+    if (patches.length === 0) continue;
+
+    const rawPath =
+      parseAttrValue(attrStr, attrNames) ||
+      attrStr.match(/\b(?:path|file|filepath|file_path|target|filename|name|src)\s*=\s*([^\s"'>`]+)/i)?.[1] ||
+      extractDiffHeaderPath(inner, validWorkspacePaths) ||
+      extractPathFromPrecedingLines(
+        markdown.slice(Math.max(0, match.index - 900), match.index),
+        validWorkspacePaths
+      );
+    if (!rawPath) continue;
+    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false);
+    if (!resolved) continue;
+
+    consumedRanges.push([match.index, match.index + match[0].length]);
+    pushOrMerge({
+      id: makeId('patch'),
+      path: resolved,
+      content: '',
+      action: 'patch',
+      patches,
+    });
   }
 
-  // Format 2: <file|write_file|create_file|update_file path|file="...">...</...>
+  // Format 2: <file|write_file|create_file|update_file|new_file ...>...</...>
   const fileTagRegex =
-    /<(file|write_file|create_file|update_file)\s+([^>]+)>\r?\n?([\s\S]*?)\r?\n?<\/\1>/gi;
+    /<(file|write_file|create_file|update_file|new_file)(?:\s+([^>]*))?>\r?\n?([\s\S]*?)\r?\n?<\/\1>/gi;
   while ((match = fileTagRegex.exec(markdown)) !== null) {
-    const attrStr = match[2];
+    if (isInsideRanges(match.index, consumedRanges)) continue;
+    const attrStr = match[2] || '';
     const body = match[3];
     const rawPath =
-      parseAttrValue(attrStr, ['path', 'file', 'target', 'filename']) ||
-      attrStr.match(/\b(?:path|file|target|filename)\s*=\s*([^\s"'>]+)/i)?.[1];
+      parseAttrValue(attrStr, attrNames) ||
+      attrStr.match(/\b(?:path|file|filepath|file_path|target|filename|name|src)\s*=\s*([^\s"'>`]+)/i)?.[1] ||
+      extractPathFromFirstCommentLine(body, validWorkspacePaths) ||
+      extractPathFromPrecedingLines(
+        markdown.slice(Math.max(0, match.index - 900), match.index),
+        validWorkspacePaths
+      );
     if (!rawPath) continue;
-    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false) || rawPath;
+    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false);
+    if (!resolved) continue;
+
+    consumedRanges.push([match.index, match.index + match[0].length]);
     // Pastikan body tidak terbungkus ulang satu pasang code fence ```...```
     pushOrMerge({
       id: makeId('edit'),
@@ -245,14 +411,18 @@ export function extractProposedEdits(
   // Format 3: <delete|delete_file path|file="..." />
   const deleteTagRegex = /<(?:delete|delete_file)\s+([^>]+?)\s*\/?>/gi;
   while ((match = deleteTagRegex.exec(markdown)) !== null) {
+    if (isInsideRanges(match.index, consumedRanges)) continue;
     const attrStr = match[1];
     const rawPath = (
-      parseAttrValue(attrStr, ['path', 'file', 'target', 'filename']) ||
-      attrStr.match(/\b(?:path|file|target|filename)\s*=\s*([^\s"'>]+)/i)?.[1] ||
+      parseAttrValue(attrStr, attrNames) ||
+      attrStr.match(/\b(?:path|file|filepath|file_path|target|filename|name|src)\s*=\s*([^\s"'>`]+)/i)?.[1] ||
       ''
     ).replace(/\/+$/, '');
     if (!rawPath) continue;
-    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false) || rawPath;
+    const resolved = resolveCandidateEditPath(rawPath, validWorkspacePaths, false);
+    if (!resolved) continue;
+
+    consumedRanges.push([match.index, match.index + match[0].length]);
     pushOrMerge({
       id: makeId('del'),
       path: resolved,
@@ -261,87 +431,110 @@ export function extractProposedEdits(
     });
   }
 
-  // Format 4 & 5: Code fences (termasuk SEARCH/REPLACE mandiri, header path/file=,
-  // komentar path di baris pertama, atau heading path tepat di atas blok kode).
-  // Berjalan untuk path yang BELUM tertangkap tag XML di atas agar respons campuran
-  // (mis. 1 <patch> + 1 blok kode biasa) tidak kehilangan usulan perbaikan ke-2.
-  const fenceRegex = /```([^\n`]*)\n([\s\S]*?)```/g;
+  // Format 4 & 5: Code fences (mendukung 3+ backtick, unified diff, SEARCH/REPLACE mandiri,
+  // header path/file=, komentar path, atau heading path hingga 8 baris di atas blok kode).
+  const fenceRegex = /(`{3,})([^\n`]*)\n([\s\S]*?)\1/g;
   while ((match = fenceRegex.exec(markdown)) !== null) {
     const matchIndex = match.index;
-    const header = match[1].trim();
-    const body = match[2];
-    const textBefore = markdown.slice(Math.max(0, matchIndex - 320), matchIndex);
+    const matchEnd = matchIndex + match[0].length;
+    if (isInsideRanges(matchIndex, consumedRanges)) continue;
 
-    // Abaikan fence yang berada di dalam tag <file>/<patch> yang sudah diproses
-    const lastOpenXml = Math.max(
-      textBefore.lastIndexOf('<file '),
-      textBefore.lastIndexOf('<patch '),
-      textBefore.lastIndexOf('<write_file '),
-      textBefore.lastIndexOf('<edit_file ')
-    );
-    const lastCloseXml = Math.max(
-      textBefore.lastIndexOf('</file>'),
-      textBefore.lastIndexOf('</patch>'),
-      textBefore.lastIndexOf('</write_file>'),
-      textBefore.lastIndexOf('</edit_file>')
-    );
-    if (lastOpenXml > lastCloseXml) continue;
+    const header = match[2].trim();
+    const body = match[3];
+    const textBefore = markdown.slice(Math.max(0, matchIndex - 900), matchIndex);
 
-    // Cek apakah isi code fence mengandung tag <patch>/<file> (sudah ditangani di atas)
-    if (/<\/?(?:patch|file|write_file|create_file|update_file|edit_file|patch_file)\b/i.test(body)) {
-      continue;
-    }
+    // Jika fence membungkus tag <patch>/<file> yang valid dan belum tertangkap di atas (mis. lupa tag penutup)
+    const innerTagAttrMatch = body.match(
+      /<(?:patch|edit|edit_file|patch_file|replace_file|file|write_file|create_file|update_file)\s+([^>]+)>/i
+    );
+    const innerXmlPath = innerTagAttrMatch
+      ? parseAttrValue(innerTagAttrMatch[1], attrNames)
+      : undefined;
 
     const langToken = header.split(/\s+/)[0]?.split(':')[0]?.toLowerCase() || '';
-    const attrMatch = header.match(/(?:file|path|filename)\s*=\s*["']?([^\s"']+)["']?/i);
+    const attrMatch = header.match(/(?:file|path|filepath|file_path|filename)\s*=\s*["'`]?([^\s"'`]+)["'`]?/i);
     const colonMatch = header.match(/^(?:[a-zA-Z0-9_+-]+:)?([\w./-]+\.[a-zA-Z0-9]{1,8})$/);
     const explicitSpacePath = header.match(/^[a-zA-Z0-9_+-]+\s+([\w./-]+\.[a-zA-Z0-9]{1,8})$/);
 
-    const explicitPathRaw = attrMatch?.[1] || colonMatch?.[1] || explicitSpacePath?.[1];
+    const explicitPathRaw = innerXmlPath || attrMatch?.[1] || colonMatch?.[1] || explicitSpacePath?.[1];
     const hasExplicitHeaderPath = Boolean(explicitPathRaw);
 
     let candidatePath: string | null = explicitPathRaw
       ? resolveCandidateEditPath(
           explicitPathRaw,
           validWorkspacePaths,
-          !attrMatch && !colonMatch?.[1]?.includes('/')
+          !attrMatch && !innerXmlPath && !colonMatch?.[1]?.includes('/')
         )
       : null;
 
+    const patchBlocks = parsePatchBlocksFromInner(body);
+    const isDiffOrPatch = langToken === 'diff' || langToken === 'patch';
+
     if (!candidatePath) {
-      if (NON_FILE_FENCE_LANGS.has(langToken) && !hasExplicitHeaderPath) {
-        continue;
+      if (isDiffOrPatch) {
+        candidatePath =
+          extractDiffHeaderPath(body, validWorkspacePaths) ||
+          extractPathFromFirstCommentLine(body, validWorkspacePaths) ||
+          extractPathFromPrecedingLines(textBefore, validWorkspacePaths);
+      } else {
+        if (NON_FILE_FENCE_LANGS.has(langToken) && !hasExplicitHeaderPath && patchBlocks.length === 0) {
+          continue;
+        }
+        const prevLine = textBefore
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop();
+        if (prevLine && ERROR_REPORT_CONTEXT_RE.test(prevLine)) {
+          continue;
+        }
+        candidatePath =
+          extractDiffHeaderPath(body, validWorkspacePaths) ||
+          extractPathFromFirstCommentLine(body, validWorkspacePaths) ||
+          extractPathFromPrecedingLines(textBefore, validWorkspacePaths);
       }
-      const prevLine = textBefore
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .pop();
-      if (prevLine && EXAMPLE_OR_ERROR_CONTEXT_RE.test(prevLine)) {
-        continue;
-      }
-      candidatePath =
-        extractPathFromFirstCommentLine(body, validWorkspacePaths) ||
-        extractPathFromPrecedingLines(textBefore, validWorkspacePaths);
     }
 
-    if (!candidatePath || seenPaths.has(candidatePath)) continue;
+    if (!candidatePath) continue;
 
-    // Apakah blok ini sebenarnya git-style SEARCH/REPLACE patch?
-    const conflictPatches = parsePatchBlocksFromInner(body);
-    if (conflictPatches.length > 0) {
+    // Jika fence berisi blok patch (<search>/<replace>, <<< SEARCH, atau unified diff),
+    // selalu parsing sebagai patch & gabungkan meski file sudah pernah muncul.
+    if (patchBlocks.length > 0) {
+      consumedRanges.push([matchIndex, matchEnd]);
       pushOrMerge({
         id: makeId('patch'),
         path: candidatePath,
         content: '',
         action: 'patch',
-        patches: conflictPatches,
+        patches: patchBlocks,
       });
       continue;
     }
 
+    // Untuk fence diff/patch tanpa hunk/SEARCH valid, jangan timpa seluruh file.
+    if (isDiffOrPatch && !hasExplicitHeaderPath) {
+      continue;
+    }
+
+    if (seenPaths.has(candidatePath)) continue;
+
+    // Jika fence membungkus tag <file ...> tanpa penutup </file>, kupas wrapper XML-nya.
+    const wrappedFileTagMatch = body.match(
+      /^\s*<(?:file|write_file|create_file|update_file|new_file)\s+[^>]*>\r?\n?([\s\S]*?)(?:\r?\n?<\/(?:file|write_file|create_file|update_file|new_file)>\s*)?$/i
+    );
+    const effectiveBody = wrappedFileTagMatch ? wrappedFileTagMatch[1] : body;
+
+    // Abaikan jika isinya sebenarnya membungkus tag <patch>/<file> mentah tanpa blok valid
+    if (
+      /<\/?(?:patch|edit|edit_file|patch_file|replace_file|modify_file|change|file|write_file|create_file|update_file|new_file)\b/i.test(
+        effectiveBody
+      )
+    ) {
+      continue;
+    }
+
     // Hindari menangkap snippet contoh 1-baris sebagai pengganti file penuh
-    const trimmedBody = body.replace(/\r\n/g, '\n').replace(/\n$/, '');
+    const trimmedBody = effectiveBody.replace(/\r\n/g, '\n').replace(/\n$/, '');
     const lineCount = trimmedBody.split('\n').length;
     if (!hasExplicitHeaderPath && lineCount < 2 && trimmedBody.trim().length < 25) {
       continue;
@@ -354,11 +547,36 @@ export function extractProposedEdits(
       continue;
     }
 
+    consumedRanges.push([matchIndex, matchEnd]);
     pushOrMerge({
       id: makeId('fence'),
       path: candidatePath,
       content: trimmedBody,
       action: 'upsert',
+    });
+  }
+
+  // Format 6: Blok <search>...</search><replace>...</replace> atau SEARCH/REPLACE mandiri
+  // di luar tag XML dan di luar code fence.
+  const standalonePatchRegex =
+    /(?:<search\b[^>]*>\r?\n?[\s\S]*?\r?\n?<\/search>[\s\S]{0,160}?<replace\b[^>]*>\r?\n?[\s\S]*?\r?\n?<\/replace>|<{3,12}\s*(?:SEARCH|ORIGINAL|OLD|BEFORE)[^\n]*\r?\n[\s\S]*?\r?\n={3,12}[^\n]*\r?\n[\s\S]*?\r?\n>{3,12}\s*(?:REPLACE|UPDATED|NEW|AFTER)[^\n]*)/gi;
+  while ((match = standalonePatchRegex.exec(markdown)) !== null) {
+    if (isInsideRanges(match.index, consumedRanges)) continue;
+    const rawBlock = match[0];
+    const patches = parsePatchBlocksFromInner(rawBlock);
+    if (patches.length === 0) continue;
+
+    const textBefore = markdown.slice(Math.max(0, match.index - 900), match.index);
+    const candidatePath = extractPathFromPrecedingLines(textBefore, validWorkspacePaths);
+    if (!candidatePath) continue;
+
+    consumedRanges.push([match.index, match.index + rawBlock.length]);
+    pushOrMerge({
+      id: makeId('patch'),
+      path: candidatePath,
+      content: '',
+      action: 'patch',
+      patches,
     });
   }
 
@@ -790,7 +1008,7 @@ export interface SearchCodeRequest {
 
 function parseAttrValue(attrStr: string, names: string[]): string | undefined {
   for (const name of names) {
-    const re = new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i');
+    const re = new RegExp(`\\b${name}\\s*=\\s*["'\`]([^"'\`]+)["'\`]`, 'i');
     const m = re.exec(attrStr);
     if (m && m[1].trim()) return m[1].trim();
   }
