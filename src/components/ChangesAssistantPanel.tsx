@@ -6,7 +6,8 @@
  * TrackedChangeCard, analisa jawaban AI utama ada di ResponseReviewCard, opsi cepat di
  * AssistantQuickSettings, dan kontrak tipe di assistantTypes.
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Archive,
   BarChart3,
@@ -16,6 +17,7 @@ import {
   Loader2,
   ListChecks,
   RefreshCw,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   SlidersHorizontal,
@@ -28,6 +30,7 @@ import { isSensitivePath } from '../lib/assistantLint';
 import { AppliedArchiveModal } from './AppliedArchiveModal';
 import { AssistantFollowUpChat } from './assistant/AssistantFollowUpChat';
 import { AssistantQuickSettings } from './assistant/AssistantQuickSettings';
+import { WorkPlanCard } from './assistant/WorkPlanCard';
 import { ResponseReviewCard } from './assistant/ResponseReviewCard';
 import { TrackedChangeCard } from './assistant/TrackedChangeCard';
 import { ALIGNMENT_META } from './assistant/assistantShared';
@@ -56,6 +59,10 @@ interface ChangesAssistantPanelProps {
   onSendPromptToMainChat?: (prompt: string) => void;
 }
 
+/** Scrollbar tipis & halus (Tailwind arbitrary) untuk area yang bisa digulir. */
+const SCROLLBAR_CLS =
+  '[scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300 hover:[&::-webkit-scrollbar-thumb]:bg-slate-400 dark:[&::-webkit-scrollbar-thumb]:bg-slate-700 dark:hover:[&::-webkit-scrollbar-thumb]:bg-slate-600';
+
 const FILTER_TABS: { key: ChangeFilter; label: string }[] = [
   { key: 'active', label: 'Aktif' },
   { key: 'pending', label: 'Menunggu' },
@@ -81,6 +88,8 @@ export function ChangesAssistantPanel({
   const [showQuickSettings, setShowQuickSettings] = useState(false);
   const [filter, setFilter] = useState<ChangeFilter>('active');
   const [archiveOpen, setArchiveOpen] = useState(false);
+  // NAVIGASI KEYBOARD (B.9): indeks kartu yang sedang terfokus di daftar aktif.
+  const [focusedIdx, setFocusedIdx] = useState(0);
 
   const advice = assistantAi.advice;
   const adviceByOrder = useMemo(() => {
@@ -123,6 +132,48 @@ export function ChangesAssistantPanel({
         return activeItems;
     }
   }, [filter, activeItems, summary.pendingItems, summary.items]);
+
+  // Reset fokus saat filter/daftar berubah, lalu gulir kartu terfokus agar selalu terlihat.
+  useEffect(() => {
+    setFocusedIdx(0);
+  }, [filter, filterItems.length]);
+
+  useEffect(() => {
+    const item = filterItems[focusedIdx];
+    if (!item) return;
+    document.getElementById(`tracked-change-${item.order}`)?.scrollIntoView({ block: 'nearest' });
+  }, [focusedIdx, filterItems]);
+
+  // J/K atau panah = pindah item, A = setujui, R = tolak, D = buka diff.
+  // Hanya aktif saat fokus berada di dalam daftar (bukan saat mengetik di input).
+  const handleListKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+      const max = filterItems.length - 1;
+      if (max < 0) return;
+      const item = filterItems[focusedIdx];
+      if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedIdx((i) => Math.min(max, i + 1));
+      } else if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedIdx((i) => Math.max(0, i - 1));
+      } else if (item) {
+        if (e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          onApplyTrackedEdit(item.msgId, item.edit);
+        } else if ((e.key === 'r' || e.key === 'R') && item.status === 'pending') {
+          e.preventDefault();
+          onRejectEdit(item.msgId, item.edit.id);
+        } else if (e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          onPreviewTrackedEdit(item.edit);
+        }
+      }
+    },
+    [filterItems, focusedIdx, onApplyTrackedEdit, onRejectEdit, onPreviewTrackedEdit]
+  );
 
   const filterCounts = useMemo(
     () => ({
@@ -183,7 +234,12 @@ export function ChangesAssistantPanel({
   return (
     <div className="flex h-full flex-col overflow-hidden bg-slate-50/60 dark:bg-slate-950">
       {/* ===================== KARTU HEADER ASISTEN ===================== */}
-      <div className="shrink-0 space-y-2.5 border-b border-slate-200 bg-white px-3 py-3 dark:border-slate-800 dark:bg-slate-900">
+      {/* Diberi scroll sendiri (maks 58% tinggi panel): konten header — opsi cepat,
+          statistik, budget, laporan review, ide saran, tanya asisten, analisa jawaban —
+          bisa melebihi tinggi layar. Tanpa ini, bagian bawah header TERPOTONG mentok. */}
+      <div
+        className={`${SCROLLBAR_CLS} max-h-[58%] shrink-0 space-y-2.5 overflow-y-auto border-b border-slate-200 bg-white px-3 pb-3.5 pt-3 dark:border-slate-800 dark:bg-slate-900`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5">
             <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-indigo-100 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-300">
@@ -266,21 +322,35 @@ export function ChangesAssistantPanel({
           ))}
         </div>
 
+        {/* WORK PLAN (Fase 4): checklist tahapan kerja dari jawaban AI utama */}
+        <WorkPlanCard assistantAi={assistantAi} isMainStreaming={isStreaming} />
+
         {/* BUDGET token sesi (C.11): meter pemakaian review AI berbayar */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[10px]">
             <span className="font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
               Budget token sesi
             </span>
-            <span
-              className={`font-mono font-semibold tabular-nums ${
-                assistantAi.budgetExhausted
-                  ? 'text-rose-700 dark:text-rose-300'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {assistantAi.sessionTokens.toLocaleString('id-ID')} /{' '}
-              {assistantAi.maxSessionTokens.toLocaleString('id-ID')}
+            <span className="inline-flex items-center gap-1">
+              <span
+                className={`font-mono font-semibold tabular-nums ${
+                  assistantAi.budgetExhausted
+                    ? 'text-rose-700 dark:text-rose-300'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {assistantAi.sessionTokens.toLocaleString('id-ID')} /{' '}
+                {assistantAi.maxSessionTokens.toLocaleString('id-ID')}
+              </span>
+              <button
+                type="button"
+                onClick={assistantAi.onResetSessionTokens}
+                disabled={assistantAi.sessionTokens === 0}
+                title="Reset penghitung token sesi asisten ke 0 (batas tetap)"
+                className="rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-indigo-700 disabled:opacity-35 disabled:hover:bg-transparent dark:hover:bg-slate-800 dark:hover:text-indigo-300"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+              </button>
             </span>
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -509,6 +579,9 @@ export function ChangesAssistantPanel({
           <Archive className="h-3 w-3" />
           Arsip ({summary.appliedItems.length})
         </button>
+        <span className="hidden shrink-0 font-mono text-[9.5px] text-slate-400 2xl:inline dark:text-slate-500">
+          J/K navigasi · A setujui · R tolak · D diff
+        </span>
       </div>
 
       {/* Tombol batch */}
@@ -546,7 +619,13 @@ export function ChangesAssistantPanel({
         </div>
       )}
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+      <div
+        className={`${SCROLLBAR_CLS} min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-4 pt-2.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-indigo-400`}
+        tabIndex={0}
+        role="list"
+        aria-label="Daftar perubahan — J/K navigasi, A setujui, R tolak, D diff"
+        onKeyDown={handleListKeyDown}
+      >
         {filterItems.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-1.5 py-10 text-center">
             <CheckCircle2 className="h-7 w-7 text-emerald-500 dark:text-emerald-400" />
@@ -563,7 +642,7 @@ export function ChangesAssistantPanel({
               key={`${item.msgId}-${item.edit.id}`}
               item={item}
               isNext={filter === 'active' && item.order === nextActionable?.order}
-              isFocused={false}
+              isFocused={idx === focusedIdx}
               itemAdvice={adviceByOrder.get(item.order)}
               lintFindings={assistantAi.lintFindings}
               isStreaming={isStreaming}

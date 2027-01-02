@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { ConnectedRepoState, SettingsTab } from '../../types';
 import type { AppUser } from '../../lib/api';
+import { formatCompactTokens, type SessionTokenUsage } from '../../lib/tokenUsage';
 
 export interface TopBarProps {
   /** Mode gelap aktif; menentukan ikon yang ditampilkan. */
@@ -56,6 +57,9 @@ export interface TopBarProps {
   /** Menghapus seluruh riwayat chat sesi aktif. */
   onClearChat?: () => void;
 
+  /** Akumulasi token sesi chat AI utama (masuk/keluar) — null/0 berarti belum ada. */
+  sessionTokenUsage?: SessionTokenUsage | null;
+
   /** Akun yang sedang masuk, dipakai untuk label tooltip tombol Keluar. */
   user: AppUser | null;
 
@@ -75,6 +79,7 @@ export function TopBar({
   modelName,
   connectedRepo,
   changeCount,
+  sessionTokenUsage,
   hasChatHistory = false,
   isStreaming = false,
   onClearChat,
@@ -145,6 +150,27 @@ export function TopBar({
           title="Ubah provider, model, atau payload AI"
           className="inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-200 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
         >
+          {sessionTokenUsage && sessionTokenUsage.totalTokens > 0 && (
+            <span
+              title={
+                'Pemakaian token sesi chat ini (akumulasi):\n' +
+                `↑ Masuk : ${sessionTokenUsage.promptTokens.toLocaleString('id-ID')} token\n` +
+                `↓ Keluar: ${sessionTokenUsage.completionTokens.toLocaleString('id-ID')} token\n` +
+                `Σ Total : ${sessionTokenUsage.totalTokens.toLocaleString('id-ID')} token`
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+            >
+              <span className="text-emerald-600 dark:text-emerald-400">
+                ↑{formatCompactTokens(sessionTokenUsage.promptTokens)}
+              </span>
+              <span className="text-indigo-600 dark:text-indigo-400">
+                ↓{formatCompactTokens(sessionTokenUsage.completionTokens)}
+              </span>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                Σ{formatCompactTokens(sessionTokenUsage.totalTokens)}
+              </span>
+            </span>
+          )}
           {providerName && (
             <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
               {providerName}

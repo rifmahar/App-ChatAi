@@ -5,6 +5,7 @@
  */
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import type { ProposedFileEdit } from '../../types';
+import { useModalA11y } from '../../hooks/useModalA11y';
 
 interface SensitiveApplyConfirmModalProps {
   edit: ProposedFileEdit | null;
@@ -17,14 +18,19 @@ export function SensitiveApplyConfirmModal({
   onCancel,
   onConfirm,
 }: SensitiveApplyConfirmModalProps) {
+  // Aksesibilitas: Escape menutup, Tab terjebak di dalam modal, fokus awal
+  // otomatis, dan fokus kembali ke tombol pemicu saat modal ditutup.
+  const containerRef = useModalA11y(Boolean(edit), onCancel);
   if (!edit) return null;
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+      ref={containerRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4 outline-none backdrop-blur-xs"
       role="alertdialog"
       aria-modal="true"
-      aria-label="Konfirmasi file sensitif"
+      aria-labelledby="sensitive-apply-title"
     >
       <div className="w-full max-w-md overflow-hidden rounded-2xl border border-amber-300 bg-white shadow-2xl dark:border-amber-800 dark:bg-slate-900">
         {/* Header */}
@@ -33,7 +39,10 @@ export function SensitiveApplyConfirmModal({
             <ShieldAlert className="h-5 w-5" />
           </span>
           <div>
-            <h3 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white">
+            <h3
+              id="sensitive-apply-title"
+              className="font-display text-[15px] font-semibold text-slate-900 dark:text-white"
+            >
               File sensitif terdeteksi
             </h3>
             <p className="mt-0.5 text-[12px] leading-snug text-slate-600 dark:text-slate-300">

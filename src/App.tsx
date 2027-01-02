@@ -28,6 +28,7 @@ import {
   PRD_PATH,
 } from './lib/prd';
 import { collectProposedChanges, type RightPanelTab } from './lib/changesTracker';
+import { sumSessionTokenUsage } from './lib/tokenUsage';
 import type { SavePrdPayload } from './components/modals/PrdBuilderModal';
 import { CURATED_OPENROUTER_MODELS } from './data/starterWorkspace';
 import { useTheme } from './hooks/useTheme';
@@ -168,6 +169,15 @@ export default function App() {
     onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => {
       chat.handleRequestAiFixMultiplePatches(edit);
     },
+    // WORK PLAN: tombol "Mulai Tahap N" mengisi kotak chat utama (menunggu klik user).
+    onSendPromptToMainChat: (prompt: string) => {
+      chat.setChatInput(prompt);
+      pushToast({
+        type: 'info',
+        title: 'Prompt tahapan dimasukkan ke kotak chat',
+        detail: 'Periksa lalu kirim ke AI koding utama.',
+      });
+    },
   });
 
   const assistantAiPanelBinding = useMemo<AssistantAiPanelBinding>(
@@ -217,6 +227,7 @@ export default function App() {
       maxSessionTokens: assistantAi.maxSessionTokens,
       budgetExhausted: assistantAi.budgetExhausted,
       updateBudgetCap: assistantAi.updateBudgetCap,
+      onResetSessionTokens: assistantAi.resetSessionTokens,
       followUpMessages: assistantAi.followUpMessages,
       isAskingFollowUp: assistantAi.isAskingFollowUp,
       followUpError: assistantAi.followUpError,
@@ -228,6 +239,11 @@ export default function App() {
       autoPilotActionsUsed: assistantAi.autoPilotActionsUsed,
       autoPilotIdeas: assistantAi.autoPilotIdeas,
       onClearAutoPilotIdeas: assistantAi.clearAutoPilotIdeas,
+      workPlan: assistantAi.workPlan,
+      planPromptStep: assistantAi.planPromptStep,
+      onStartPlanStep: assistantAi.startPlanStep,
+      onDismissPlanPrompt: assistantAi.dismissPlanPrompt,
+      onClearWorkPlan: assistantAi.clearWorkPlan,
       effectiveLabel: assistantAi.effectiveTarget?.label || 'Belum dikonfigurasi',
       effectiveModel: assistantAi.effectiveTarget?.model || '',
       onOpenEngineSettings: auth.isAdmin ? handleOpenAssistantEngineSettings : undefined,
@@ -268,6 +284,7 @@ export default function App() {
       assistantAi.maxSessionTokens,
       assistantAi.budgetExhausted,
       assistantAi.updateBudgetCap,
+      assistantAi.resetSessionTokens,
       assistantAi.followUpMessages,
       assistantAi.isAskingFollowUp,
       assistantAi.followUpError,
@@ -277,6 +294,11 @@ export default function App() {
       assistantAi.autoPilotActionsUsed,
       assistantAi.autoPilotIdeas,
       assistantAi.clearAutoPilotIdeas,
+      assistantAi.workPlan,
+      assistantAi.planPromptStep,
+      assistantAi.startPlanStep,
+      assistantAi.dismissPlanPrompt,
+      assistantAi.clearWorkPlan,
       assistantAi.effectiveTarget,
       auth.isAdmin,
       handleOpenAssistantEngineSettings,
@@ -799,6 +821,11 @@ export default function App() {
     ]
   );
 
+  // Penghitung token sesi chat AI utama (masuk + keluar, akumulasi seluruh pesan).
+  // Dihitung dari pesan yang sudah di-debounce agar badge TopBar tidak memicu
+  // render ulang pada tiap chunk streaming.
+  const sessionTokenUsage = useMemo(() => sumSessionTokenUsage(debouncedMessages), [debouncedMessages]);
+
   // Hitung pemakaian context token live (hingga 1.000.000 token).
   // Pesan & input di-debounce agar estimasi token yang berat tidak dihitung ulang
   // pada setiap ketikan maupun setiap chunk streaming — referensi objek contextUsage
@@ -901,6 +928,7 @@ export default function App() {
         modelName={provState.config.model}
         connectedRepo={github.connectedRepo}
         changeCount={workspace.changes.length}
+        sessionTokenUsage={sessionTokenUsage}
         hasChatHistory={chat.messages.length > 0}
         isStreaming={chat.isStreaming}
         onClearChat={handleClearChatHistory}

@@ -15,6 +15,7 @@ import type {
 } from '../../types';
 import type { MainAiDigest } from '../../lib/assistantDigest';
 import type { LocalLintFinding } from '../../lib/assistantLint';
+import type { WorkPlan } from '../../lib/workPlan';
 
 export interface AssistantAiPanelBinding {
   config: AssistantAiConfig;
@@ -56,6 +57,8 @@ export interface AssistantAiPanelBinding {
   budgetExhausted: boolean;
   /** Ubah batas budget token sesi (dipersist ke localStorage). */
   updateBudgetCap: (n: number) => void;
+  /** Reset penghitung token sesi asisten ke 0 (tombol ↺ di meter budget). */
+  onResetSessionTokens: () => void;
   /** Riwayat tanya-jawab follow-up pada laporan review aktif. */
   followUpMessages: AssistantFollowUpMessage[];
   isAskingFollowUp: boolean;
@@ -69,6 +72,14 @@ export interface AssistantAiPanelBinding {
   /** AUTO-PILOT: ide pengembangan lanjutan setelah tugas selesai. */
   autoPilotIdeas: string[];
   onClearAutoPilotIdeas: () => void;
+  /** WORK PLAN: rencana kerja bertahap yang terdeteksi dari jawaban AI utama. */
+  workPlan: WorkPlan | null;
+  /** Tahap yang ditawarkan popup "Mulai Tahap N" (menunggu klik user). */
+  planPromptStep: number | null;
+  /** Mulai tahap: kirim prompt pemicu ke kotak chat utama. */
+  onStartPlanStep: (stepNo: number, title: string) => void;
+  onDismissPlanPrompt: () => void;
+  onClearWorkPlan: () => void;
   effectiveLabel: string;
   effectiveModel: string;
   onOpenEngineSettings?: () => void;

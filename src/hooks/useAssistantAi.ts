@@ -36,6 +36,14 @@ import { fetchProviderModels } from '../lib/providerClient';
 import { runLocalAssistantLint } from '../lib/assistantLint';
 import { detectPendingAiAction } from '../lib/pendingActionDetector';
 import {
+  applyProgressToPlan,
+  extractWorkPlanFromText,
+  isPlanComplete,
+  nextPendingStep,
+  parseWorkPlanAiResponse,
+  type WorkPlan,
+} from '../lib/workPlan';
+import {
   normalizeSecretEnvName,
   runGatewayConnectionTest,
 } from '../lib/providerHelpers';
@@ -77,6 +85,8 @@ export interface UseAssistantAiOptions {
   onContinueMessage: (messageId: string) => void;
   /** AUTO-PILOT: minta AI utama membuat ulang patch yang gagal diterapkan. */
   onRequestAiFixMultiplePatches: (edit: ProposedFileEdit) => void;
+  /** WORK PLAN: masukkan prompt pemicu tahap ke kotak chat utama (menunggu klik user). */
+  onSendPromptToMainChat: (prompt: string) => void;
 }
 
 export function useAssistantAi({
@@ -90,6 +100,7 @@ export function useAssistantAi({
   pushToast,
   onContinueMessage,
   onRequestAiFixMultiplePatches,
+  onSendPromptToMainChat,
 }: UseAssistantAiOptions) {
   const [config, setConfig] = useState<AssistantAiConfig>(() => {
     try {
@@ -212,6 +223,35 @@ export function useAssistantAi({
     setAutoPilotIdeas([]);
   }, []);
 
+  // ===== WORK PLAN TRACKER (Fase 4) =====
+  // Rencana kerja bertahan lintas giliran chat (tidak tertimpa digest baru).
+  const [workPlan, setWorkPlan] = useState<WorkPlan | null>(null);
+  /** Tahap yang ditawarkan lewat popup "Mulai Tahap N" — menunggu klik user. */
+  const [planPromptStep, setPlanPromptStep] = useState<number | null>(null);
+  const planPromptedKeyRef = useRef('');
+  const planFinalReviewedRef = useRef('');
+  const planAiTriedMsgIdRef = useRef('');
+
+  const clearWorkPlan = useCallback((): void => {
+    setWorkPlan(null);
+    setPlanPromptStep(null);
+  }, []);
+
+  const dismissPlanPrompt = useCallback((): void => {
+    setPlanPromptStep(null);
+  }, []);
+
+  /** Popup menunggu klik user: tombol pada kartu memasukkan prompt ke chat utama. */
+  const startPlanStep = useCallback(
+    (stepNo: number, title: string): void => {
+      onSendPromptToMainChat(
+        `Silakan lanjutkan mengerjakan Tahap ${stepNo} — ${title} sesuai rencana kerja.`
+      );
+      setPlanPromptStep(null);
+    },
+    [onSendPromptToMainChat]
+  );
+
   // Ekstraksi lokal (0 token) jawaban AI utama terakhir — selalu siap bahkan sebelum API dipanggil
   const lastAssistantMessage = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -274,6 +314,14 @@ export function useAssistantAi({
       if (Array.isArray(parsed.followUpMessages)) {
         setFollowUpMessages(parsed.followUpMessages);
       }
+      // 3b) Work plan — hanya bila masih milik pesan AI utama yang sama.
+      if (
+        parsed.workPlan &&
+        parsed.workPlan.sourceMessageId === latestDigest.messageId &&
+        Array.isArray(parsed.workPlan.steps)
+      ) {
+        setWorkPlan(parsed.workPlan);
+      }
       // 4) Pemakaian budget token sesi.
       if (Number.isFinite(parsed.sessionTokens) && (parsed.sessionTokens ?? 0) > 0) {
         setSessionTokens(parsed.sessionTokens as number);
@@ -307,6 +355,12 @@ export function useAssistantAi({
       fileAskNotifiedRef.current = '';
       ideasDoneKeyRef.current = '';
       autoPilotWarnedRef.current = false;
+      // Work Plan Tracker ikut dibersihkan bersama sesi chat.
+      setWorkPlan(null);
+      setPlanPromptStep(null);
+      planPromptedKeyRef.current = '';
+      planFinalReviewedRef.current = '';
+      planAiTriedMsgIdRef.current = '';
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [latestDigest]);
@@ -326,6 +380,7 @@ export function useAssistantAi({
         advice,
         responseReview: aiResponseReview,
         followUpMessages,
+        workPlan,
         sessionTokens,
         savedAt: Date.now(),
       });
@@ -352,6 +407,132 @@ export function useAssistantAi({
   const debouncedLatestDigest = useDebouncedValue(latestDigest, AUTO_REVIEW_DEBOUNCE_MS);
   // Respons AI utama terakhir (versi stabil) — dasar semua aksi Auto-Pilot.
   const debouncedLastAssistant = useDebouncedValue(lastAssistantMessage, 1200);
+
+  // ===== WORK PLAN: ekstraksi regex 0-token dari jawaban AI utama =====
+  useEffect(() => {
+    const m = debouncedLastAssistant;
+    if (!m || m.role !== 'assistant' || m.error || isMainStreaming) return;
+    const found = extractWorkPlanFromText(m.content, m.id);
+    if (found) {
+      // Pertahankan progres plan lama bila jumlah tahap sama (jawaban berulang),
+      // selain itu gunakan plan baru dengan status awal.
+      setWorkPlan((prev) => {
+        if (
+          prev &&
+          prev.steps.length === found.steps.length &&
+          prev.steps.every((s, i) => s.no === found.steps[i].no)
+        ) {
+          return { ...found, steps: prev.steps.map((s) => ({ ...s })) };
+        }
+        return found;
+      });
+      planAiTriedMsgIdRef.current = m.id;
+    } else if (
+      // FALLBACK AI: regex tidak menemukan apa pun → minta asisten mengekstrak
+      // (berbayar — hanya sekali per pesan, guard budget & koneksi).
+      config.autoPilot &&
+      canTestConnection &&
+      effectiveTarget?.model &&
+      !budgetExhausted &&
+      planAiTriedMsgIdRef.current !== m.id
+    ) {
+      planAiTriedMsgIdRef.current = m.id;
+      void (async () => {
+        try {
+          const res = await runAssistantFollowUp({
+            assistantConfig: config,
+            activeConfig,
+            providers,
+            question:
+              'Dari jawaban AI utama di bawah, ekstrak rencana kerja bertahap bila ADA. ' +
+              'Jawab HANYA baris berformat "TAHAP N: judul singkat" (satu baris per tahap, urut). ' +
+              'Bila tidak ada tahapan, jawab persis: TIDAK ADA.',
+            digest: latestDigest,
+            advice: null,
+            history: [],
+            queueStats: {
+              total: changesSummary.total,
+              pending: changesSummary.pendingItems.length,
+              failed: changesSummary.failedItems.length,
+              applied: changesSummary.appliedItems.length,
+              rejected: changesSummary.rejectedCount,
+            },
+          });
+          if (res.totalTokens && res.totalTokens > 0) {
+            setSessionTokens((prev) => prev + (res.totalTokens || 0));
+          }
+          if (/^TIDAK ADA/i.test(res.content.trim())) return;
+          const plan = parseWorkPlanAiResponse(res.content, m.id);
+          if (plan) setWorkPlan(plan);
+        } catch {
+          // Ekstraksi plan bersifat bonus — kegagalan diabaikan.
+        }
+      })();
+    }
+  }, [
+    debouncedLastAssistant,
+    isMainStreaming,
+    config.autoPilot,
+    config,
+    activeConfig,
+    providers,
+    latestDigest,
+    changesSummary,
+    canTestConnection,
+    effectiveTarget?.model,
+    budgetExhausted,
+  ]);
+
+  // ===== WORK PLAN: update status tahapan dari progres review AI / antrean =====
+  useEffect(() => {
+    if (!workPlan) return;
+    let doneCount: number | null = null;
+    if (advice && advice.planProgressPct > 0) {
+      // Progres persen dari review AI dipetakan proporsional ke jumlah tahap.
+      doneCount = (advice.planProgressPct / 100) * workPlan.steps.length;
+    } else if (
+      changesSummary.pendingItems.length === 0 &&
+      changesSummary.failedItems.length === 0 &&
+      changesSummary.appliedItems.length > 0
+    ) {
+      // Semua file usulan sudah diterapkan → seluruh tahap selesai.
+      doneCount = workPlan.steps.length;
+    }
+    if (doneCount === null) return;
+    setWorkPlan((prev) => (prev ? applyProgressToPlan(prev, doneCount as number) : prev));
+  }, [workPlan, advice, changesSummary]);
+
+  // ===== WORK PLAN: popup "Mulai Tahap N" saat Auto-Pilot aktif — MENUNGGU KLIK USER =====
+  useEffect(() => {
+    if (!config.autoPilot || !workPlan || isMainStreaming) return;
+    if (isPlanComplete(workPlan)) return;
+    const step = nextPendingStep(workPlan);
+    if (!step) return;
+    const key = `${workPlan.id}:${step.no}`;
+    if (planPromptedKeyRef.current === key) return;
+    planPromptedKeyRef.current = key;
+    setPlanPromptStep(step.no);
+    pushToast({
+      type: 'info',
+      title: `Rencana kerja terdeteksi: ${workPlan.steps.length} tahap`,
+      detail: `Tahap berikutnya: Tahap ${step.no} — ${step.title}. Buka panel Asisten untuk memulai.`,
+    });
+  }, [config.autoPilot, workPlan, isMainStreaming, pushToast]);
+
+  // ===== WORK PLAN: tahap terakhir selesai → review hasil akhir OTOMATIS =====
+  useEffect(() => {
+    if (!config.autoPilot || !workPlan || budgetExhausted) return;
+    if (!isPlanComplete(workPlan)) return;
+    if (planFinalReviewedRef.current === workPlan.id) return;
+    if (changesSummary.appliedItems.length === 0) return;
+    planFinalReviewedRef.current = workPlan.id;
+    pushToast({
+      type: 'success',
+      title: 'Auto-Pilot: seluruh tahapan selesai',
+      detail: 'Menjalankan review hasil akhir atas seluruh perubahan yang diterapkan...',
+    });
+    void runArchiveAudit();
+  }, [config.autoPilot, workPlan, budgetExhausted, changesSummary.appliedItems.length, runArchiveAudit]);
 
   const updateConfig = useCallback((patch: Partial<AssistantAiConfig>): void => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -389,6 +570,13 @@ export function useAssistantAi({
   const clearFollowUps = useCallback((): void => {
     setFollowUpMessages([]);
     setFollowUpError(null);
+  }, []);
+
+  /** Reset penghitung token sesi asisten ke 0 (tombol ↺ di meter budget).
+   *  Mode hemat otomatis nonaktif kembali; batas (cap) tidak berubah. */
+  const resetSessionTokens = useCallback((): void => {
+    setSessionTokens(0);
+    budgetWarnedRef.current = false;
   }, []);
 
   const stopFollowUp = useCallback((): void => {
@@ -1129,7 +1317,13 @@ export function useAssistantAi({
     autoPilotActionsUsed,
     autoPilotIdeas,
     clearAutoPilotIdeas,
+    workPlan,
+    planPromptStep,
+    startPlanStep,
+    dismissPlanPrompt,
+    clearWorkPlan,
     sessionTokens,
+    resetSessionTokens,
     maxSessionTokens,
     budgetExhausted,
     updateBudgetCap,
