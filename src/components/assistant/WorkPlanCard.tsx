@@ -19,7 +19,12 @@ export function WorkPlanCard({ assistantAi, isMainStreaming }: WorkPlanCardProps
   const doneCount = plan.steps.filter((s) => s.status === 'done').length;
   const pct = Math.round((doneCount / plan.steps.length) * 100);
   const promptStep = assistantAi.planPromptStep;
-  const promptStepData = promptStep != null ? plan.steps.find((s) => s.no === promptStep) : null;
+  // Konsistensi: popup hanya untuk tahap yang BENAR-BENAR belum selesai di plan —
+  // sumber yang sama dengan spinner `active` di daftar di bawah.
+  const promptStepData =
+    promptStep != null
+      ? plan.steps.find((s) => s.no === promptStep && s.status !== 'done') ?? null
+      : null;
 
   return (
     <div className="space-y-1.5 rounded-lg border border-sky-200 bg-sky-50/60 p-2.5 dark:border-sky-800 dark:bg-sky-950/40">

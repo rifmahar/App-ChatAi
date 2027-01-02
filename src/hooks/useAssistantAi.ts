@@ -114,6 +114,26 @@ function findLastAssistantMessage(messages: ChatMessage[]): ChatMessage | null {
   return null;
 }
 
+/**
+ * Pembangun prompt "Mulai Tahap N" — SATU-SATUNYA tempat teks prompt disusun,
+ * selalu dari objek tahap yang berasal dari workPlan (sumber state tunggal),
+ * sehingga nomor/judul tahap di popup, prompt chat, dan spinner identik.
+ */
+function buildStepStartPrompt(
+  step: { no: number; title: string },
+  advice: AssistantAiAdvice | null
+): string {
+  const lines: string[] = [];
+  if (advice?.workSummary) {
+    lines.push(`Ringkasan kerja dari asisten: ${advice.workSummary}`);
+  }
+  if (advice?.impactSummary) {
+    lines.push(`Dampak perubahan: ${advice.impactSummary}`);
+  }
+  const adviceBlock = lines.length > 0 ? `\n\n${lines.join('\n')}` : '';
+  return `Kerjakan Tahap ${step.no}: ${step.title}.\nFokus tuntas pada tahap ini sesuai rencana kerja sebelumnya — jangan mulai tahap lain sebelum tahap ini selesai.${adviceBlock}`;
+}
+
 export function useAssistantAi(params: UseAssistantAiParams) {
   const {
     activeConfig,
@@ -580,7 +600,29 @@ export function useAssistantAi(params: UseAssistantAiParams) {
   const [workPlan, setWorkPlan] = useState<WorkPlan | null>(() =>
     readJson<WorkPlan | null>(WORKPLAN_STORAGE_KEY, null)
   );
-  const [planPromptStep, setPlanPromptStep] = useState<number | null>(null);
+  const workPlanRef = useRef(workPlan);
+  workPlanRef.current = workPlan;
+
+  // VALIDASI KONSISTENSI — SATU SUMBER STATE TUNGGAL:
+  // `planPromptStep` TIDAK lagi state lepas; ia diturunkan dari status tahap di
+  // workPlan (tahap pertama yang belum done = tahap ber-spinner `active`).
+  // Dengan begitu popup "Mulai Tahap N", prompt chat, dan indikator loading
+  // membaca objek tahap yang sama dan mustahil menampilkan nomor berbeda.
+  // Aksi "Nanti" hanya menyimpan penanda dismiss per-plan — tidak mengubah plan.
+  const [dismissedPrompt, setDismissedPrompt] = useState<{ planId: string; no: number } | null>(null);
+  const planPromptStep = useMemo<number | null>(() => {
+    if (!workPlan) return null;
+    const next = nextActionableStep(workPlan);
+    if (!next) return null;
+    if (
+      dismissedPrompt &&
+      dismissedPrompt.planId === workPlan.sourceMessageId &&
+      dismissedPrompt.no === next.no
+    ) {
+      return null;
+    }
+    return next.no;
+  }, [workPlan, dismissedPrompt]);
 
   const persistWorkPlan = useCallback((plan: WorkPlan | null) => {
     if (plan) writeJson(WORKPLAN_STORAGE_KEY, plan);
@@ -604,52 +646,46 @@ export function useAssistantAi(params: UseAssistantAiParams) {
     if (plan && (!workPlan || workPlan.sourceMessageId !== plan.sourceMessageId)) {
       setWorkPlan(plan);
       persistWorkPlan(plan);
-      // Gunakan nextActionableStep (tahap pertama yang BELUM done), bukan
-      // nextPendingStep — tahap pertama hasil ekstraksi berstatus 'active'
-      // sehingga sebelumnya popup selalu melompat ke Tahap 2.
-      const next = nextActionableStep(plan);
-      setPlanPromptStep(next ? next.no : null);
+      // Popup tidak perlu di-set manual — planPromptStep otomatis mengikuti
+      // status tahap di plan (derived). Cukup reset penanda dismiss plan lama.
+      setDismissedPrompt(null);
     }
   }, [messages, isMainStreaming, workPlan, persistWorkPlan]);
 
   const startPlanStep = useCallback(
-    (stepNo: number, title: string) => {
+    (stepNo: number) => {
       const p = paramsRef.current;
-      // Sisipkan saran asisten ke prompt (bukan teks baku saja) agar AI utama
-      // langsung menerima konteks antrean & dampak yang dianalisis asisten.
-      const advice = adviceRef.current;
-      const adviceLines: string[] = [];
-      if (advice?.workSummary) {
-        adviceLines.push(`Ringkasan kerja dari asisten: ${advice.workSummary}`);
-      }
-      if (advice?.impactSummary) {
-        adviceLines.push(`Dampak perubahan: ${advice.impactSummary}`);
-      }
-      const adviceBlock =
-        adviceLines.length > 0 ? `\n\n${adviceLines.join('\n')}` : '';
-      p.onSendPromptToMainChat(
-        `Kerjakan Tahap ${stepNo}: ${title}.\nFokus tuntas pada tahap ini sesuai rencana kerja sebelumnya — jangan mulai tahap lain sebelum tahap ini selesai.${adviceBlock}`
-      );
+      // SATU SUMBER KEBENARAN: objek tahap SELALU diambil dari workPlan (state
+      // tunggal), bukan dari argumen UI — popup, prompt chat, dan spinner
+      // memakai objek tahap yang sama sehingga "Tahap N" dijamin identik.
+      const plan = workPlanRef.current;
+      const step = plan?.steps.find((s) => s.no === stepNo) ?? null;
+      if (!step) return;
+      // Sisipkan saran asisten ke prompt agar AI utama menerima konteks nyata.
+      p.onSendPromptToMainChat(buildStepStartPrompt(step, adviceRef.current));
       setWorkPlan((prev) => {
         if (!prev) return prev;
-        // HANYA tandai tahap ini sebagai sedang dikerjakan (active) — tidak
-        // mencoret tahap lain. Pencoretan sah terjadi lewat markStepDone setelah
-        // tahap benar-benar selesai (sebelumnya applyProgressToPlan(stepNo - 1)
-        // memaksa mencoret semua tahap sebelum N padahal belum dikerjakan).
-        const next = markStepActive(prev, stepNo);
+        // HANYA tandai tahap ini aktif — tidak mencoret tahap lain. Pencoretan
+        // sah hanya lewat markStepDone setelah tahap benar-benar selesai.
+        const next = markStepActive(prev, step.no);
         persistWorkPlan(next);
         return next;
       });
-      setPlanPromptStep(null);
     },
     [persistWorkPlan]
   );
 
-  const dismissPlanPrompt = useCallback(() => setPlanPromptStep(null), []);
+  const dismissPlanPrompt = useCallback(() => {
+    // "Nanti" menyembunyikan popup untuk tahap berikutnya pada plan INI saja;
+    // saat plan berganti (AI menyusun rencana baru) popup muncul kembali.
+    const plan = workPlanRef.current;
+    const next = plan ? nextActionableStep(plan) : null;
+    if (plan && next) setDismissedPrompt({ planId: plan.sourceMessageId, no: next.no });
+  }, []);
 
   const clearWorkPlan = useCallback(() => {
     setWorkPlan(null);
-    setPlanPromptStep(null);
+    setDismissedPrompt(null);
     persistWorkPlan(null);
   }, [persistWorkPlan]);
 
