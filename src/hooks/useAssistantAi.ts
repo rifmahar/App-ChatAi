@@ -21,10 +21,10 @@ import type {
   OpenRouterKeyInfo,
   OpenRouterModel,
   ProposedFileEdit,
-  ToastItem,
   WorkspaceFile,
 } from '../types';
 import type { ProposedChangesSummary } from '../lib/changesTracker';
+import type { PushToastFn } from './useToasts';
 import {
   DEFAULT_ASSISTANT_AI_CONFIG,
   resolveAssistantTarget,
@@ -70,7 +70,7 @@ export interface UseAssistantAiParams {
   messages: ChatMessage[];
   isMainStreaming: boolean;
   workspaceFiles: WorkspaceFile[];
-  pushToast: (toast: ToastItem) => void;
+  pushToast: PushToastFn;
   /** AUTO-PILOT: lanjutkan respons utama yang terpotong. */
   onContinueMessage: (messageId: string) => void;
   /** AUTO-PILOT: minta AI utama memperbaiki patch yang gagal cocok. */
@@ -98,7 +98,17 @@ function writeJson(key: string, value: unknown): void {
 
 function loadPersistedAssistantConfig(): AssistantAiConfig {
   const stored = readJson<Partial<AssistantAiConfig>>(CONFIG_STORAGE_KEY, {});
-  return { ...DEFAULT_ASSISTANT_AI_CONFIG, ...stored, apiKey: '' };
+  return {
+    ...DEFAULT_ASSISTANT_AI_CONFIG,
+    ...stored,
+    providerSource:
+      typeof stored.providerSource === 'string' && stored.providerSource
+        ? stored.providerSource
+        : DEFAULT_ASSISTANT_AI_CONFIG.providerSource,
+    customEndpoint: typeof stored.customEndpoint === 'string' ? stored.customEndpoint : '',
+    model: typeof stored.model === 'string' ? stored.model : '',
+    apiKey: '',
+  };
 }
 
 function persistAssistantConfig(config: AssistantAiConfig): void {
@@ -143,7 +153,6 @@ export function useAssistantAi(params: UseAssistantAiParams) {
     messages,
     isMainStreaming,
     workspaceFiles,
-    pushToast,
   } = params;
 
   // Ref param terbaru — membuat semua callback stabil (identitas tidak berubah

@@ -278,14 +278,6 @@ export function ChatPanel(props: ChatPanelProps) {
     if (!isPinnedToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [props.messages, props.isStreaming]);
-</search>
-<search>
-  const triggerSend = (overrideText?: string): void => {
-    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
-    props.onSendMessage(overrideText);
-  };
-</search>
-<replace>
   const triggerSend = (overrideText?: string): void => {
     // Pesan baru dari pengguna selalu mengaktifkan kembali ikuti-otomatis.
     isPinnedToBottomRef.current = true;
@@ -343,11 +335,6 @@ export function ChatPanel(props: ChatPanelProps) {
   const canSend =
     !props.isStreaming &&
     (Boolean(props.inputValue.trim()) || props.attachedImages.length > 0);
-
-  const triggerSend = (overrideText?: string): void => {
-    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
-    props.onSendMessage(overrideText);
-  };
 
   // Enter menghasilkan baris baru (newline); Ctrl+Enter / Cmd+Enter mengirim perintah
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {

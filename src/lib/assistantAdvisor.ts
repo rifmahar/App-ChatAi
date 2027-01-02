@@ -63,19 +63,21 @@ export function resolveAssistantTarget(
   activeConfig: OpenRouterConfig,
   providers: AIProviderConfig[]
 ): ResolvedAssistantTarget {
-  const customModel = assistantConfig.model.trim();
+  const customModel = (assistantConfig.model || '').trim();
 
   if (assistantConfig.providerSource === '__custom__') {
-    const rawEndpoint = assistantConfig.customEndpoint.trim();
+    const rawEndpoint = (assistantConfig.customEndpoint || '').trim();
     const baseUrl = normalizeBaseUrlClient(rawEndpoint);
-    const endpoint = rawEndpoint.match(/\/chat\/completions\/?$/i)
+    const endpoint = !baseUrl
+      ? ''
+      : rawEndpoint.match(/\/chat\/completions\/?$/i)
       ? rawEndpoint.replace(/\/+$/, '')
       : buildChatEndpointFromBase(baseUrl);
     return {
       label: baseUrl || 'Endpoint kustom',
       baseUrl,
       endpoint,
-      apiKey: assistantConfig.apiKey.trim(),
+      apiKey: (assistantConfig.apiKey || '').trim(),
       secretEnvName: assistantConfig.secretEnvName?.trim() || undefined,
       providerId: undefined,
       model: customModel,
@@ -86,21 +88,22 @@ export function resolveAssistantTarget(
   if (assistantConfig.providerSource !== '__active__') {
     const profile = providers.find((p) => p.id === assistantConfig.providerSource);
     if (profile) {
-      const baseUrl = normalizeBaseUrlClient(profile.baseUrl);
+      const baseUrl = normalizeBaseUrlClient(profile.baseUrl || '');
       return {
-        label: profile.name,
+        label: profile.name || 'Provider tersimpan',
         baseUrl,
-        endpoint: buildChatEndpointFromBase(baseUrl),
-        apiKey: profile.apiKey.trim(),
+        endpoint: baseUrl ? buildChatEndpointFromBase(baseUrl) : '',
+        apiKey: (profile.apiKey || '').trim(),
         secretEnvName: profile.secretEnvName?.trim() || undefined,
         providerId: profile.id,
-        model: customModel || profile.model.trim(),
+        model: customModel || (profile.model || '').trim(),
         customHeaders: {},
       };
     }
   }
 
-  const baseUrl = normalizeBaseUrlClient(activeConfig.endpoint);
+  const rawActiveEndpoint = (activeConfig.endpoint || '').trim();
+  const baseUrl = normalizeBaseUrlClient(rawActiveEndpoint);
   let customHeaders: Record<string, string> = {};
   if (activeConfig.customHeadersJson?.trim()) {
     try {
@@ -116,11 +119,11 @@ export function resolveAssistantTarget(
   return {
     label: activeConfig.providerName || 'Provider aktif',
     baseUrl,
-    endpoint: activeConfig.endpoint.trim(),
-    apiKey: activeConfig.apiKey.trim(),
+    endpoint: rawActiveEndpoint,
+    apiKey: (activeConfig.apiKey || '').trim(),
     secretEnvName: activeConfig.secretEnvName?.trim() || undefined,
     providerId: activeConfig.activeProviderId,
-    model: customModel || activeConfig.model.trim(),
+    model: customModel || (activeConfig.model || '').trim(),
     customHeaders,
   };
 }
