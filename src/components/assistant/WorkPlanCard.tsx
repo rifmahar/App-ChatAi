@@ -4,7 +4,7 @@
  * Popup "Mulai Tahap N" MENUNGGU KLIK USER — tombol memasukkan prompt pemicu
  * ke kotak chat utama (terkunci saat streaming).
  */
-import { CheckCircle2, Circle, ListTodo, Loader2, Play, X } from 'lucide-react';
+import { CheckCheck, CheckCircle2, Circle, ListTodo, Loader2, Play, X } from 'lucide-react';
 import type { AssistantAiPanelBinding } from './assistantTypes';
 
 interface WorkPlanCardProps {
@@ -79,7 +79,21 @@ export function WorkPlanCard({ assistantAi, isMainStreaming }: WorkPlanCardProps
             <span className={s.status === 'done' ? 'line-through opacity-70' : ''}>
               <strong className="font-semibold">Tahap {s.no}:</strong> {s.title}
             </span>
+            {/* Sinyal C: penanda selesai manual untuk tahap tanpa usulan file
+                (refactor, dokumentasi, verifikasi) agar plan bisa benar-benar tuntas. */}
+            {s.status === 'active' && (
+              <button
+                type="button"
+                title="Tandai tahap ini selesai"
+                onClick={() => assistantAi.onCompletePlanStep(s.no)}
+                className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900"
+              >
+                <CheckCheck className="h-2.5 w-2.5" />
+                Tandai selesai
+              </button>
+            )}
           </li>
+</parameter>
         ))}
       </ul>
 

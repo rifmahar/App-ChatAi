@@ -6,6 +6,7 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  CornerDownLeft,
   Loader2,
   Play,
   RefreshCw,
@@ -28,6 +29,12 @@ interface ResponseReviewCardProps {
   /** Progres AKTUAL antrean (0-100) dari panel — menggantikan estimasi hardcoded mode lokal. */
   actualProgressPct?: number;
   onApprovePendingAction?: (prompt: string, targetFiles: string[]) => void;
+  /**
+   * Mengirim saran asisten ke kotak chat AI utama. Hanya aktif untuk review
+   * mode 'ai' — saran mode lokal adalah template aturan, bukan opini AI, sehingga
+   * sengaja tidak ditawarkan agar tidak menyesatkan.
+   */
+  onSendPromptToMainChat?: (prompt: string) => void;
 }
 
 export function ResponseReviewCard({
@@ -38,6 +45,7 @@ export function ResponseReviewCard({
   expanded,
   actualProgressPct,
   onApprovePendingAction,
+  onSendPromptToMainChat,
 }: ResponseReviewCardProps) {
   const [showDigestPoints, setShowDigestPoints] = useState(false);
 
@@ -60,6 +68,37 @@ export function ResponseReviewCard({
   const shortModelLabel = assistantAi.effectiveModel
     ? assistantAi.effectiveModel.split('/').pop() || assistantAi.effectiveModel
     : 'Belum dipilih';
+  // Saran hanya boleh dikirim bila benar-benar keluaran AI (bukan template lokal).
+  const sendableRecommendation =
+    Boolean(onSendPromptToMainChat) &&
+    !isStreaming &&
+    responseReview?.mode === 'ai' &&
+    Boolean(responseReview.recommendation.trim());
+
+  const handleSendRecommendation = (): void => {
+    if (!onSendPromptToMainChat || !responseReview) return;
+    const contextLine = latestDigest?.headline
+      ? `Konteks jawaban AI utama: ${latestDigest.headline}`
+      : '';
+    const filesLine =
+      latestDigest && latestDigest.mentionedFiles.length > 0
+        ? `File terkait: ${latestDigest.mentionedFiles.join(', ')}`
+        : '';
+    onSendPromptToMainChat(
+      [
+        'Tindaklanjuti saran dari Asisten Koding berikut pada pekerjaan kita sekarang:',
+        '',
+        responseReview.recommendation.trim(),
+        '',
+        contextLine,
+        filesLine,
+        '',
+        'Terapkan saran tersebut. Jika ada bagian yang kurang jelas, tanyakan dulu sebelum menulis kode.',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    );
+  };
 
   return (
     <div className="space-y-2 rounded-lg border border-slate-200/90 bg-white/95 p-2.5 text-[11.5px] dark:border-slate-800 dark:bg-slate-900">
@@ -149,7 +188,23 @@ export function ResponseReviewCard({
             <p className="leading-snug">
               <strong className="text-slate-900 dark:text-white">Saran asisten:</strong>{' '}
               {responseReview.recommendation}
+              {responseReview.mode === 'ai' && (
+                <span className="ml-1 align-middle text-[9.5px] font-semibold text-indigo-600 dark:text-indigo-300">
+                  · dari {shortModelLabel}
+                </span>
+              )}
             </p>
+            {sendableRecommendation && (
+              <button
+                type="button"
+                onClick={handleSendRecommendation}
+                title="Kirim saran ini ke kotak chat AI utama"
+                className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-white px-2 py-1 text-[10.5px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/60"
+              >
+                <CornerDownLeft className="h-2.5 w-2.5" />
+                Kirim saran ke AI utama
+              </button>
+            )}
           </div>
 
           {/* Deteksi Konfirmasi Sebelum Menulis Kode */}

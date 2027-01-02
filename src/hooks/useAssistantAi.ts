@@ -41,9 +41,11 @@ import {
 } from '../lib/assistantDigest';
 import { runLocalAssistantLint, type LocalLintFinding } from '../lib/assistantLint';
 import {
+  activeStep,
   extractWorkPlanFromText,
   isPlanComplete,
   markStepActive,
+  markStepDone,
   nextActionableStep,
   type WorkPlan,
 } from '../lib/workPlan';
@@ -122,6 +124,44 @@ function findLastAssistantMessage(messages: ChatMessage[]): ChatMessage | null {
     if (m.role === 'assistant' && m.content.trim()) return m;
   }
   return null;
+}
+
+/** Kunci persist baseline tahap berjalan (disimpan bersama WORKPLAN_STORAGE_KEY). */
+const STEP_RUN_STORAGE_KEY = 'kodesync.assistant.stepRun';
+
+/** Baseline tahap berjalan untuk deteksi "tahap selesai" 0-token. */
+interface StepRunBaseline {
+  planId: string;
+  no: number;
+  startedMsgId: string;
+  editIds: string[];
+}
+
+/**
+ * BASELINE 0-TOKEN: seluruh ID usulan edit yang sudah ada di chat pada saat
+ * sebuah tahap dimulai. Edit dengan ID di luar baseline = milik tahap berjalan,
+ * sehingga penyelesaiannya bisa dideteksi tanpa memanggil AI sama sekali.
+ */
+function collectEditIds(messages: ChatMessage[]): string[] {
+  const ids: string[] = [];
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.proposedEdits) continue;
+    for (const e of m.proposedEdits) ids.push(e.id);
+  }
+  return ids;
+}
+
+/** Edit yang muncul SETELAH baseline tahap dimulai (kandidat pekerjaan tahap ini). */
+function findNewEdits(
+  messages: ChatMessage[],
+  knownIds: ReadonlySet<string>
+): ProposedFileEdit[] {
+  const out: ProposedFileEdit[] = [];
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.proposedEdits) continue;
+    for (const e of m.proposedEdits) if (!knownIds.has(e.id)) out.push(e);
+  }
+  return out;
 }
 
 /**
@@ -442,18 +482,27 @@ export function useAssistantAi(params: UseAssistantAiParams) {
       } catch (err) {
         if (ac.signal.aborted) return;
         // Fallback lokal 0-token agar panel tetap aktif walau API gagal.
-        review = buildLocalResponseReview(digest);
+        // Work Plan diteruskan supaya persentase progres memakai status tahapan
+        // yang nyata (done/total), bukan heuristik 60/25/40.
+        review = buildLocalResponseReview(digest, workPlanRef.current);
+</parameter>
         setResponseReviewError(
           err instanceof Error ? err.message : 'Review AI gagal — menampilkan ringkasan lokal.'
         );
       }
       setResponseReview(review);
       writeJson(REVIEW_CACHE_KEY, review);
+      // HITUNG BUDGET: review AI adalah pemanggil termalas (autoReviewOnNewEdits
+      // default aktif) — tanpa baris ini pemakaian token review tidak pernah masuk
+      // penghitung sesi, sehingga budgetExhausted terlambat terpicu dan indikator
+      // token di panel Provider Engine menyesatkan. Fallback lokal 0-token aman
+      // karena addTokens mengabaikan nilai kosong/nol.
+      addTokens(review.totalTokens);
     } finally {
       if (abortReviewRef.current === ac) abortReviewRef.current = null;
       if (!ac.signal.aborted) setIsReviewingResponse(false);
     }
-  }, []);
+  }, [addTokens]);
 
   const stopResponseReview = useCallback(() => {
     abortReviewRef.current?.abort();
@@ -612,6 +661,24 @@ export function useAssistantAi(params: UseAssistantAiParams) {
   const workPlanRef = useRef(workPlan);
   workPlanRef.current = workPlan;
 
+  // Baseline tahap berjalan — dipakai deteksi "tahap selesai" secara deterministik.
+  // Dipersist bersama plan agar refresh halaman di tengah tahap tidak membuat
+  // rencana kerja macet (baseline hilang = tidak ada acuan edit baru).
+  const stepRunRef = useRef<StepRunBaseline | null>(() =>
+    readJson<StepRunBaseline | null>(STEP_RUN_STORAGE_KEY, null)
+  );
+
+  const persistStepRun = useCallback((run: StepRunBaseline | null) => {
+    if (run) writeJson(STEP_RUN_STORAGE_KEY, run);
+    else {
+      try {
+        localStorage.removeItem(STEP_RUN_STORAGE_KEY);
+      } catch {
+        // abaikan
+      }
+    }
+  }, []);
+
   // VALIDASI KONSISTENSI — SATU SUMBER STATE TUNGGAL:
   // `planPromptStep` TIDAK lagi state lepas; ia diturunkan dari status tahap di
   // workPlan (tahap pertama yang belum done = tahap ber-spinner `active`).
@@ -655,6 +722,9 @@ export function useAssistantAi(params: UseAssistantAiParams) {
     if (plan && (!workPlan || workPlan.sourceMessageId !== plan.sourceMessageId)) {
       setWorkPlan(plan);
       persistWorkPlan(plan);
+      // Plan baru = baseline tahap lama tidak berlaku lagi.
+      stepRunRef.current = null;
+      persistStepRun(null);
       // Popup tidak perlu di-set manual — planPromptStep otomatis mengikuti
       // status tahap di plan (derived). Cukup reset penanda dismiss plan lama.
       setDismissedPrompt(null);
@@ -674,15 +744,89 @@ export function useAssistantAi(params: UseAssistantAiParams) {
       p.onSendPromptToMainChat(buildStepStartPrompt(step, adviceRef.current));
       setWorkPlan((prev) => {
         if (!prev) return prev;
-        // HANYA tandai tahap ini aktif — tidak mencoret tahap lain. Pencoretan
-        // sah hanya lewat markStepDone setelah tahap benar-benar selesai.
-        const next = markStepActive(prev, step.no);
+        let next = prev;
+        // Sinyal B: memulai Tahap N secara eksplisit berarti tahap aktif sebelumnya
+        // (nomor lebih kecil) sudah tuntas — cegah popup melompat & plan macet.
+        const running = activeStep(next);
+        if (running && running.no < step.no && running.status !== 'done') {
+          next = markStepDone(next, running.no);
+        }
+        next = markStepActive(next, step.no);
         persistWorkPlan(next);
         return next;
+      });
+      // Rekam baseline (0 token) untuk deteksi penyelesaian otomatis tahap ini.
+      const lastMsg = findLastAssistantMessage(p.messages);
+      const run: StepRunBaseline = {
+        planId: plan.sourceMessageId,
+        no: step.no,
+        startedMsgId: lastMsg?.id || '',
+        editIds: collectEditIds(p.messages),
+      };
+      stepRunRef.current = run;
+      persistStepRun(run);
+    },
+    [persistWorkPlan, persistStepRun]
+  );
+
+  /**
+   * Tandai tahap selesai (sinyal C — manual, maupun dipanggil otomatis oleh
+   * efek deteksi baseline). Ini SATU-SATUNYA jalur menuju status 'done',
+   * sehingga isPlanComplete() / ide lanjutan Auto-Pilot akhirnya bisa terpicu.
+   */
+  const completePlanStep = useCallback(
+    (stepNo: number, opts?: { silent?: boolean }) => {
+      const plan = workPlanRef.current;
+      if (!plan) return;
+      const step = plan.steps.find((s) => s.no === stepNo);
+      if (!step || step.status === 'done') return;
+      const next = markStepDone(plan, stepNo);
+      setWorkPlan(next);
+      persistWorkPlan(next);
+      if (stepRunRef.current?.no === stepNo) {
+        stepRunRef.current = null;
+        persistStepRun(null);
+      }
+      if (opts?.silent) return;
+      const following = nextActionableStep(next);
+      paramsRef.current.pushToast({
+        type: 'success',
+        title: `Tahap ${step.no} selesai`,
+        detail: following
+          ? `Lanjut ke Tahap ${following.no}: ${following.title}.`
+          : 'Seluruh rencana kerja tuntas — ide lanjutan Auto-Pilot siap.',
       });
     },
     [persistWorkPlan]
   );
+
+  // Sinyal A (0 token): Tahap berjalan dianggap selesai bila respons baru AI
+  // utama sudah ada DAN seluruh usulan edit yang muncul setelah baseline tahap
+  // ini diterapkan bersih (bukan partial/rejected). Tahap tanpa usulan file
+  // (refactor/dokumentasi) selesai begitu respons baru non-error masuk.
+  useEffect(() => {
+    if (isMainStreaming) return;
+    const run = stepRunRef.current;
+    const plan = workPlanRef.current;
+    if (!run || !plan || run.planId !== plan.sourceMessageId) return;
+    const step = plan.steps.find((s) => s.no === run.no);
+    if (!step || step.status === 'done') {
+      stepRunRef.current = null;
+      return;
+    }
+    const last = findLastAssistantMessage(messages);
+    if (!last || last.id === run.startedMsgId) return; // belum ada respons baru
+    if (last.error) return; // respons gagal — tahap belum tuntas
+    const newEdits = findNewEdits(messages, new Set(run.editIds));
+    if (newEdits.length === 0) {
+      completePlanStep(run.no, { silent: true });
+      return;
+    }
+    const allApplied = newEdits.every(
+      (e) => e.applied && !e.partialApplied && !e.rejected
+    );
+    if (allApplied) completePlanStep(run.no, { silent: true });
+  }, [messages, isMainStreaming, completePlanStep]);
 
   const dismissPlanPrompt = useCallback(() => {
     // "Nanti" menyembunyikan popup untuk tahap berikutnya pada plan INI saja;
@@ -695,8 +839,10 @@ export function useAssistantAi(params: UseAssistantAiParams) {
   const clearWorkPlan = useCallback(() => {
     setWorkPlan(null);
     setDismissedPrompt(null);
+    stepRunRef.current = null;
+    persistStepRun(null);
     persistWorkPlan(null);
-  }, [persistWorkPlan]);
+  }, [persistWorkPlan, persistStepRun]);
 
   // ---------- Auto-Pilot ----------
   const [autoPilotActionsUsed, setAutoPilotActionsUsed] = useState<number>(() =>
@@ -860,6 +1006,7 @@ export function useAssistantAi(params: UseAssistantAiParams) {
     workPlan,
     planPromptStep,
     startPlanStep,
+    completePlanStep,
     dismissPlanPrompt,
     clearWorkPlan,
     // Target efektif (untuk badge panel)

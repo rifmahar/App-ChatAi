@@ -78,6 +78,12 @@ export interface AssistantAiPanelBinding {
   planPromptStep: number | null;
   /** Mulai tahap: kirim prompt pemicu ke kotak chat utama. */
   onStartPlanStep: (stepNo: number, title: string) => void;
+  /**
+   * Tandai tahap selesai secara manual (sinyal C). Wajib untuk tahap yang tidak
+   * menghasilkan usulan file (refactor, dokumentasi, verifikasi) sehingga
+   * isPlanComplete() bisa tercapai dan ide lanjutan Auto-Pilot terpicu.
+   */
+  onCompletePlanStep: (stepNo: number) => void;
   onDismissPlanPrompt: () => void;
   onClearWorkPlan: () => void;
   effectiveLabel: string;

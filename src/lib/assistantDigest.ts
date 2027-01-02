@@ -14,6 +14,7 @@ import {
   extractMentionedWorkspaceFiles,
   type PendingAiAction,
 } from './pendingActionDetector';
+import type { WorkPlan } from './workPlan';
 
 export interface MainAiDigest {
   messageId: string;
@@ -309,11 +310,47 @@ export function extractMainAiDigest(
   };
 }
 
+/** Progres rencana kerja yang sudah dihitung (dipakai panel & kartu review). */
+export interface WorkPlanProgress {
+  /** Persentase tahap selesai (0-100), dibulatkan. */
+  pct: number;
+  /** Jumlah tahap berstatus 'done'. */
+  doneCount: number;
+  totalSteps: number;
+  /** Label manusia, mis. "Tahap 2/4 · sedang: Wiring UI". */
+  note: string;
+}
+
+/**
+ * Hitung progres AKTUAL dari Work Plan (0 token). Ini menggantikan estimasi
+ * hardcoded 60/25/40 yang membuat persentase "mentok" di angka tebakan.
+ * Mengembalikan null bila belum ada rencana kerja yang valid.
+ */
+export function computeWorkPlanProgress(plan: WorkPlan | null | undefined): WorkPlanProgress | null {
+  if (!plan || plan.steps.length === 0) return null;
+  const totalSteps = plan.steps.length;
+  const doneCount = plan.steps.filter((s) => s.status === 'done').length;
+  const active = plan.steps.find((s) => s.status === 'active') || null;
+  const pct = Math.round((doneCount / totalSteps) * 100);
+  const note = active
+    ? `Tahap ${active.no}/${totalSteps} selesai ${doneCount} · sedang: ${active.title}`
+    : doneCount >= totalSteps
+      ? `Seluruh ${totalSteps} tahap rencana kerja selesai.`
+      : `Tahap ${doneCount}/${totalSteps} selesai · belum ada tahap yang dimulai.`;
+  return { pct, doneCount, totalSteps, note };
+}
+
 /**
  * Membangun ulasan lokal (0 token) instan agar panel Asisten Koding selalu aktif
  * dan informatif bahkan sebelum/tanpa panggilan API AI.
+ *
+ * `workPlan` opsional: bila diberikan, progres dihitung dari status tahapan yang
+ * nyata (done/total), bukan heuristik jenis jawaban.
  */
-export function buildLocalResponseReview(digest: MainAiDigest): AssistantResponseReview {
+export function buildLocalResponseReview(
+  digest: MainAiDigest,
+  workPlan?: WorkPlan | null
+): AssistantResponseReview {
   const hasMissing = digest.missingFileMentions.length > 0;
   const isConfirm = digest.kind === 'confirmation';
   const isEdits = digest.kind === 'proposed_edits';
@@ -338,6 +375,10 @@ export function buildLocalResponseReview(digest: MainAiDigest): AssistantRespons
     recommendation = `AI utama mengusulkan perubahan pada ${digest.proposedEditCount} file. Tinjau laporan perubahan & Diff sebelum menyetujui.`;
   }
 
+  // Sumber progres: Work Plan nyata (done/total) bila ada; heuristik jenis
+  // jawaban hanya fallback agar panel tidak kosong sebelum rencana dibuat.
+  const planProgress = computeWorkPlanProgress(workPlan);
+
   return {
     sourceMessageId: digest.messageId,
     mode: 'local',
@@ -348,8 +389,16 @@ export function buildLocalResponseReview(digest: MainAiDigest): AssistantRespons
     recommendation,
     alignmentStatus,
     hallucinationWarning,
-    planProgressPct: isEdits ? 60 : isConfirm ? 25 : 40,
-    planProgressNote: 'Estimasi awal lokal (aktifkan/hubungkan AI Asisten untuk skor akurat).',
+    planProgressPct: planProgress
+      ? planProgress.pct
+      : isEdits
+        ? 60
+        : isConfirm
+          ? 25
+          : 40,
+    planProgressNote: planProgress
+      ? planProgress.note
+      : 'Estimasi awal lokal (aktifkan/hubungkan AI Asisten untuk skor akurat).',
     suggestedReply: digest.pendingAction?.suggestedPrompt || '',
     keyPoints: digest.keyPoints,
     originalChars: digest.originalChars,

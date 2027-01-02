@@ -1,861 +1,577 @@
 /**
- * assistantAdvisor — layanan Reviewer AI otomatis & hemat token untuk
- * Asisten Koding Hybrid di panel Perubahan serta audit Modal Arsip Perbaikan.
+ * assistantAdvisor — lapisan "otak" Asisten Koding.
  *
- * Fitur utama:
- * 1. Cek lokal (0 token): verifikasi kecocokan `<search>` patch terhadap file lokal
- *    dan ekstraksi relasi impor antar-file.
- * 2. Review AI otomatis sebelum perubahan diterapkan:
- *    - Rangkuman kerja nyata & dampak penerapan
- *    - Estimasi progres rencana kerja (0–100%)
- *    - Deteksi apakah AI koding utama melenceng / berhalusinasi
- *    - Rekomendasi per file: approve (setujui) / review (cek) / reject (tolak/perbaiki)
- * 3. Audit Arsip (`runAssistantArchiveAudit`): mengevaluasi perbaikan yang SUDAH
- *    diterapkan terhadap rencana kerja pengguna.
+ * Semua panggilan ke model asisten (provider chat utama / profil tersimpan /
+ * endpoint kustom) bermuara di sini. Prinsip:
+ * - Asisten adalah REVIEWER independen: ia membaca ringkasan (digest) jawaban
+ *   AI utama, bukan seluruh blok kode, agar hemat token.
+ * - Setiap runner mengembalikan objek terstruktur yang sudah divalidasi; field
+ *   wajib tidak pernah kosong agar UI (ResponseReviewCard, WorkPlanCard, panel
+ *   Provider Engine) tidak crash.
+ * - Kegagalan dilempar sebagai Error (hook punya fallback lokal 0-token).
+ * - API Key hanya dibaca dari memori React / Secret server, tidak dipersist.
  */
 import type {
   AIProviderConfig,
   AssistantAiAdvice,
   AssistantAiConfig,
   AssistantAiItemAdvice,
-  AssistantAlignmentStatus,
   AssistantArchiveAudit,
-  AssistantItemVerdict,
   AssistantResponseReview,
-  AssistantResponseVerdict,
   ChatMessage,
   OpenRouterConfig,
-  WorkspaceFile,
 } from '../types';
 import type { ProposedChangesSummary, TrackedProposedChange } from './changesTracker';
-import { applyPatchBlocksToContent } from './fileParser';
-import { buildLintPromptSection, isSensitivePath, runLocalAssistantLint } from './assistantLint';
-import { extractMainAiDigest, type MainAiDigest } from './assistantDigest';
-import {
-  buildChatEndpointFromBase,
-  normalizeBaseUrlClient,
-  sendOpenRouterPayload,
-} from './providerClient';
+import type { MainAiDigest } from './assistantDigest';
+import { buildChatEndpointFromBase, sendOpenRouterPayload } from './providerClient';
 
+// ── Konstanta ────────────────────────────────────────────────
 export const DEFAULT_ASSISTANT_AI_CONFIG: AssistantAiConfig = {
   providerSource: '__active__',
   customEndpoint: '',
   apiKey: '',
-  secretEnvName: undefined,
   model: '',
   autoAnalyzeOnFailure: false,
   autoReviewOnNewEdits: true,
+  autoPilot: false,
 };
 
-export interface ResolvedAssistantTarget {
+/** Batas token keluaran per fitur — asisten hanya perlu JSON ringkas. */
+const MAX_OUTPUT_TOKENS = {
+  analysis: 1_400,
+  audit: 1_000,
+  review: 1_200,
+  followUp: 1_200,
+} as const;
+
+// ── Resolusi sumber model ────────────────────────────────────
+export interface AssistantTarget {
+  /** Label manusia → effectiveLabel di panel. */
   label: string;
+  /** '' berarti belum terkonfigurasi (runner akan melempar Error). */
   baseUrl: string;
-  endpoint: string;
+  /** Hanya dari memori React / Secret server. */
   apiKey: string;
   secretEnvName?: string;
   providerId?: string;
+  /** Model pilihan user, jika kosong ikut model provider sumber. */
   model: string;
-  customHeaders: Record<string, string>;
 }
 
 export function resolveAssistantTarget(
-  assistantConfig: AssistantAiConfig,
+  config: AssistantAiConfig,
   activeConfig: OpenRouterConfig,
   providers: AIProviderConfig[]
-): ResolvedAssistantTarget {
-  const customModel = (assistantConfig.model || '').trim();
+): AssistantTarget {
+  const preferredModel = config.model?.trim() || '';
 
-  if (assistantConfig.providerSource === '__custom__') {
-    const rawEndpoint = (assistantConfig.customEndpoint || '').trim();
-    const baseUrl = normalizeBaseUrlClient(rawEndpoint);
-    const endpoint = !baseUrl
-      ? ''
-      : rawEndpoint.match(/\/chat\/completions\/?$/i)
-      ? rawEndpoint.replace(/\/+$/, '')
-      : buildChatEndpointFromBase(baseUrl);
+  if (config.providerSource === '__active__') {
     return {
-      label: baseUrl || 'Endpoint kustom',
-      baseUrl,
-      endpoint,
-      apiKey: (assistantConfig.apiKey || '').trim(),
-      secretEnvName: assistantConfig.secretEnvName?.trim() || undefined,
-      providerId: undefined,
-      model: customModel,
-      customHeaders: {},
+      label: activeConfig.providerName?.trim() || 'Provider Chat Utama',
+      baseUrl: activeConfig.endpoint || '',
+      apiKey: activeConfig.apiKey || '',
+      secretEnvName: activeConfig.secretEnvName,
+      providerId: activeConfig.activeProviderId,
+      model: preferredModel || activeConfig.model || '',
     };
   }
 
-  if (assistantConfig.providerSource !== '__active__') {
-    const profile = providers.find((p) => p.id === assistantConfig.providerSource);
-    if (profile) {
-      const baseUrl = normalizeBaseUrlClient(profile.baseUrl || '');
-      return {
-        label: profile.name || 'Provider tersimpan',
-        baseUrl,
-        endpoint: baseUrl ? buildChatEndpointFromBase(baseUrl) : '',
-        apiKey: (profile.apiKey || '').trim(),
-        secretEnvName: profile.secretEnvName?.trim() || undefined,
-        providerId: profile.id,
-        model: customModel || (profile.model || '').trim(),
-        customHeaders: {},
-      };
-    }
-  }
-
-  const rawActiveEndpoint = (activeConfig.endpoint || '').trim();
-  const baseUrl = normalizeBaseUrlClient(rawActiveEndpoint);
-  let customHeaders: Record<string, string> = {};
-  if (activeConfig.customHeadersJson?.trim()) {
-    try {
-      const parsed = JSON.parse(activeConfig.customHeadersJson);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        customHeaders = parsed as Record<string, string>;
-      }
-    } catch {
-      customHeaders = {};
-    }
-  }
-
-  return {
-    label: activeConfig.providerName || 'Provider aktif',
-    baseUrl,
-    endpoint: rawActiveEndpoint,
-    apiKey: (activeConfig.apiKey || '').trim(),
-    secretEnvName: activeConfig.secretEnvName?.trim() || undefined,
-    providerId: activeConfig.activeProviderId,
-    model: customModel || (activeConfig.model || '').trim(),
-    customHeaders,
-  };
-}
-
-function buildLocalDependencyHints(
-  items: TrackedProposedChange[],
-  workspaceFiles: WorkspaceFile[]
-): string[] {
-  const fileByPath = new Map<string, WorkspaceFile>();
-  for (const f of workspaceFiles) {
-    if (!f.deleted) fileByPath.set(f.path, f);
-  }
-  const trackedPaths = new Map<string, number>();
-  for (const item of items) trackedPaths.set(item.edit.path, item.order);
-
-  const normalizeJoined = (fromPath: string, relSpec: string): string => {
-    const dirParts = fromPath.split('/').slice(0, -1);
-    for (const part of relSpec.split('/')) {
-      if (!part || part === '.') continue;
-      if (part === '..') dirParts.pop();
-      else dirParts.push(part);
-    }
-    return dirParts.join('/');
-  };
-
-  const hints: string[] = [];
-  const importRe = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
-
-  for (const item of items) {
-    const file = fileByPath.get(item.edit.path);
-    if (!file) continue;
-    const deps = new Set<string>();
-    let match: RegExpExecArray | null;
-    importRe.lastIndex = 0;
-    while ((match = importRe.exec(file.content)) !== null) {
-      const base = normalizeJoined(item.edit.path, match[1]);
-      const candidates = [
-        base,
-        `${base}.ts`,
-        `${base}.tsx`,
-        `${base}.js`,
-        `${base}.jsx`,
-        `${base}/index.ts`,
-        `${base}/index.tsx`,
-      ];
-      for (const c of candidates) {
-        const depOrder = trackedPaths.get(c);
-        if (depOrder && depOrder !== item.order) {
-          deps.add(`#${depOrder}(${c})`);
-          break;
-        }
-      }
-    }
-    if (deps.size > 0) {
-      hints.push(`#${item.order} ${item.edit.path} imports -> ${Array.from(deps).join(', ')}`);
-    }
-  }
-  return hints;
-}
-
-function buildPlanGoalContext(
-  messages: ChatMessage[],
-  workspaceFiles: WorkspaceFile[]
-): string {
-  const userGoals = messages
-    .filter((m) => m.role === 'user' && m.content.trim())
-    .slice(-3)
-    .map(
-      (m, idx) =>
-        `Permintaan user ${idx + 1}: ${m.content.replace(/\s+/g, ' ').trim().slice(0, 320)}`
-    );
-
-  const lastAssistant = [...messages]
-    .reverse()
-    .find((m) => m.role === 'assistant' && m.content.trim());
-  const assistantClaim = lastAssistant
-    ? `Ringkasan jawaban AI utama terakhir:\n${extractMainAiDigest(lastAssistant, workspaceFiles).compactText.slice(0, 700)}`
-    : '';
-
-  return [...userGoals, assistantClaim].filter(Boolean).join('\n');
-}
-
-function summarizeEditSnippet(item: TrackedProposedChange, fileMap: Map<string, WorkspaceFile>): string {
-  const ws = fileMap.get(item.edit.path);
-  if (item.edit.action === 'delete') {
-    return ws ? `HAPUS file (${ws.content.split('\n').length} baris)` : 'HAPUS file (tidak ada di lokal)';
-  }
-  if (item.edit.action === 'patch') {
-    const patches = item.edit.patches || [];
-    let preCheck = '';
-    if (item.status === 'pending' && ws) {
-      const check = applyPatchBlocksToContent(ws.content, patches);
-      preCheck =
-        check.failedCount > 0
-          ? `[PRE-CHECK LOKAL: ${check.appliedCount}/${patches.length} cocok, ${check.failedCount} GAGAL (${check.firstError || 'search tidak ditemukan'})]`
-          : `[PRE-CHECK LOKAL: ${check.appliedCount}/${patches.length} blok cocok]`;
-    } else if (item.status === 'pending' && !ws) {
-      preCheck = '[PRE-CHECK LOKAL: file belum ada di workspace!]';
-    }
-    const sample = patches
-      .slice(0, 2)
-      .map(
-        (p, i) =>
-          `  blok${i + 1}: -(${p.search.replace(/\s+/g, ' ').slice(0, 110)}) => +(${p.replace
-            .replace(/\s+/g, ' ')
-            .slice(0, 110)})`
-      )
-      .join('\n');
-    return `${preCheck}\n${sample}`.trim();
-  }
-  const preview = item.edit.content.replace(/\s+/g, ' ').slice(0, 180);
-  return ws
-    ? `SIMPAN penuh (${ws.content.split('\n').length} -> ${item.edit.content.split('\n').length} baris): ${preview}`
-    : `FILE BARU (${item.edit.content.split('\n').length} baris): ${preview}`;
-}
-
-function buildCompactReviewPrompt(
-  summary: ProposedChangesSummary,
-  workspaceFiles: WorkspaceFile[],
-  messages: ChatMessage[]
-): string {
-  const fileMap = new Map<string, WorkspaceFile>();
-  for (const f of workspaceFiles) {
-    if (!f.deleted) fileMap.set(f.path, f);
-  }
-
-  const lines: string[] = [];
-  const goalContext = buildPlanGoalContext(messages, workspaceFiles);
-  if (goalContext) {
-    lines.push('KONTEKS RENCANA / PERMINTAAN USER:', goalContext, '');
-  }
-
-  lines.push(
-    `STATUS ANTREAN: total=${summary.total}, arsip_selesai=${summary.appliedCount}, belum=${summary.pendingCount}, sebagian=${summary.partialCount}, gagal=${summary.failedCount}, ditolak=${summary.rejectedCount}`,
-    '',
-    'DETAIL PERUBAHAN (cek sebelum diterapkan):'
-  );
-
-  for (const item of summary.items.slice(0, 14)) {
-    const errPart = item.edit.applyError
-      ? ` | err="${item.edit.applyError.replace(/\s+/g, ' ').slice(0, 140)}"`
-      : '';
-    const guardrail = isSensitivePath(item.edit.path)
-      ? ' [GUARDRAIL: FILE SENSITIF — server/.env/dependensi, WAJIB konfirmasi eksplisit user]'
-      : '';
-    lines.push(
-      `#${item.order} [${item.status}] ${item.edit.action} ${item.edit.path}${guardrail}${errPart}`
-    );
-    if (item.status !== 'rejected') {
-      lines.push(`   ${summarizeEditSnippet(item, fileMap)}`);
-    }
-  }
-
-  const deps = buildLocalDependencyHints(summary.items, workspaceFiles);
-  if (deps.length > 0) {
-    lines.push('', 'RELASI IMPOR ANTAR FILE (deteksi lokal):', ...deps);
-  }
-
-  const lintLines = buildLintPromptSection(runLocalAssistantLint(summary.items, workspaceFiles));
-  if (lintLines.length > 0) {
-    lines.push('', ...lintLines);
-  }
-
-  return lines.join('\n');
-}
-
-function normalizeAlignment(raw: unknown): AssistantAlignmentStatus {
-  if (raw === 'hallucinating' || raw === 'partial_drift' || raw === 'on_track') {
-    return raw;
-  }
-  return 'on_track';
-}
-
-function clampPct(raw: unknown, fallback: number): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(100, Math.round(n)));
-}
-
-function extractJsonObject(rawText: string): Record<string, unknown> | null {
-  const trimmed = rawText.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  const braceStart = candidate.indexOf('{');
-  const braceEnd = candidate.lastIndexOf('}');
-  const jsonText =
-    braceStart >= 0 && braceEnd > braceStart ? candidate.slice(braceStart, braceEnd + 1) : candidate;
-  try {
-    const parsed = JSON.parse(jsonText);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseAdviceJson(
-  rawText: string,
-  summary: ProposedChangesSummary
-): Omit<
-  AssistantAiAdvice,
-  'model' | 'promptTokens' | 'completionTokens' | 'totalTokens' | 'analyzedAt'
-> {
-  const validOrders = new Set(summary.items.map((i) => i.order));
-  const fallbackOrder = summary.unresolvedItems.map((i) => i.order);
-  const fallbackNext = summary.nextActionItem?.order ?? null;
-  const fallbackPct =
-    summary.total > 0 ? Math.round((summary.appliedCount / summary.total) * 100) : 0;
-
-  const parsed = extractJsonObject(rawText);
-  if (!parsed) {
-    const cleanText = rawText.trim().slice(0, 280) || 'Review selesai.';
+  if (config.providerSource === '__custom__') {
     return {
-      summary: cleanText,
-      workSummary: cleanText,
-      impactSummary: 'Periksa tab Diff pada masing-masing file sebelum menyetujui.',
-      planProgressPct: fallbackPct,
-      planProgressNote: `${summary.appliedCount} dari ${summary.total} file sudah masuk arsip selesai.`,
-      alignmentStatus: summary.failedItems.length > 0 ? 'partial_drift' : 'on_track',
-      hallucinationWarning:
-        summary.failedItems.length > 0
-          ? 'Ada patch yang gagal cocok dengan isi file lokal — periksa sebelum diterapkan.'
-          : '',
-      recommendedOrder: fallbackOrder,
-      nextFocusOrder: fallbackNext,
-      nextReason: 'Lanjutkan dari perubahan paling atas yang belum selesai.',
-      nextAction:
-        summary.pendingItems.length > 0
-          ? 'apply'
-          : summary.failedItems.length > 1
-          ? 'fix_all'
-          : 'fix_ai',
-      items: [],
+      label: 'Endpoint Kustom',
+      baseUrl: config.customEndpoint?.trim() || '',
+      apiKey: config.apiKey || '',
+      secretEnvName: config.secretEnvName,
+      model: preferredModel,
     };
   }
 
-  const recOrder = Array.isArray(parsed.recommendedOrder)
-    ? parsed.recommendedOrder
-        .map((n) => Number(n))
-        .filter((n, idx, arr) => Number.isInteger(n) && validOrders.has(n) && arr.indexOf(n) === idx)
-    : fallbackOrder;
-
-  const nextFocusRaw = Number(parsed.nextFocusOrder);
-  const nextFocusOrder =
-    Number.isInteger(nextFocusRaw) && validOrders.has(nextFocusRaw)
-      ? nextFocusRaw
-      : recOrder[0] ?? fallbackNext;
-
-  const actionRaw = typeof parsed.nextAction === 'string' ? parsed.nextAction : '';
-  const nextAction: AssistantAiAdvice['nextAction'] =
-    actionRaw === 'apply' ||
-    actionRaw === 'fix_ai' ||
-    actionRaw === 'fix_all' ||
-    actionRaw === 'apply_all'
-      ? actionRaw
-      : summary.pendingItems.length > 0
-      ? 'apply'
-      : summary.failedItems.length > 1
-      ? 'fix_all'
-      : 'fix_ai';
-
-  const items: AssistantAiItemAdvice[] = Array.isArray(parsed.items)
-    ? parsed.items
-        .map((entry): AssistantAiItemAdvice | null => {
-          if (!entry || typeof entry !== 'object') return null;
-          const e = entry as { order?: unknown; tip?: unknown; risk?: unknown; verdict?: unknown };
-          const order = Number(e.order);
-          if (!Number.isInteger(order) || !validOrders.has(order)) return null;
-          const risk: AssistantAiItemAdvice['risk'] =
-            e.risk === 'high' || e.risk === 'medium' || e.risk === 'low' ? e.risk : 'low';
-          const verdict: AssistantItemVerdict =
-            e.verdict === 'approve' || e.verdict === 'review' || e.verdict === 'reject'
-              ? e.verdict
-              : risk === 'high'
-              ? 'reject'
-              : risk === 'medium'
-              ? 'review'
-              : 'approve';
-          const tip = typeof e.tip === 'string' ? e.tip.trim().slice(0, 180) : '';
-          if (!tip) return null;
-          return { order, tip, risk, verdict };
-        })
-        .filter((x): x is AssistantAiItemAdvice => x !== null)
-    : [];
-
-  const workSummary =
-    typeof parsed.workSummary === 'string' && parsed.workSummary.trim()
-      ? parsed.workSummary.trim()
-      : typeof parsed.summary === 'string' && parsed.summary.trim()
-      ? parsed.summary.trim()
-      : 'Perubahan siap ditinjau sebelum diterapkan.';
-
-  const impactSummary =
-    typeof parsed.impactSummary === 'string' && parsed.impactSummary.trim()
-      ? parsed.impactSummary.trim()
-      : 'Periksa kesesuaian tiap file di tab Diff sebelum menerapkan.';
-
-  const alignmentStatus = normalizeAlignment(parsed.alignmentStatus);
-  const hallucinationWarning =
-    typeof parsed.hallucinationWarning === 'string' ? parsed.hallucinationWarning.trim() : '';
+  const provider = providers.find((p) => p.id === config.providerSource);
+  if (!provider) {
+    return {
+      label: 'Profil tidak ditemukan',
+      baseUrl: '',
+      apiKey: '',
+      model: preferredModel,
+    };
+  }
 
   return {
-    summary: workSummary,
-    workSummary,
-    impactSummary,
-    planProgressPct: clampPct(parsed.planProgressPct, fallbackPct),
-    planProgressNote:
-      typeof parsed.planProgressNote === 'string' ? parsed.planProgressNote.trim() : '',
-    alignmentStatus,
-    hallucinationWarning,
-    recommendedOrder: recOrder.length > 0 ? recOrder : fallbackOrder,
-    nextFocusOrder,
-    nextReason:
-      typeof parsed.nextReason === 'string' && parsed.nextReason.trim()
-        ? parsed.nextReason.trim()
-        : 'Dahulukan file ini agar file lain yang bergantung padanya tidak bentrok.',
-    nextAction,
-    items,
+    label: provider.name,
+    baseUrl: provider.baseUrl || '',
+    apiKey: provider.apiKey || '',
+    secretEnvName: provider.secretEnvName,
+    providerId: provider.id,
+    model: preferredModel || provider.model || '',
   };
 }
 
-export async function runAssistantAiAnalysis(opts: {
-  assistantConfig: AssistantAiConfig;
-  activeConfig: OpenRouterConfig;
-  providers: AIProviderConfig[];
-  summary: ProposedChangesSummary;
-  workspaceFiles: WorkspaceFile[];
-  messages: ChatMessage[];
-  signal?: AbortSignal;
-}): Promise<AssistantAiAdvice> {
-  const target = resolveAssistantTarget(opts.assistantConfig, opts.activeConfig, opts.providers);
-
-  if (!target.endpoint) {
-    throw new Error('Endpoint Asisten AI belum diisi.');
-  }
-  if (!target.model) {
-    throw new Error('Model Asisten AI belum ditentukan.');
-  }
-
-  const systemPrompt = [
-    'Anda adalah Asisten Koding & Code Reviewer independen yang kritis, jujur, dan ringkas.',
-    'Tugas Anda: periksa hasil kerja AI koding SEBELUM diterapkan ke proyek user:',
-    '1. Rangkum apa yang sebenarnya diubah (workSummary) dan dampaknya ke aplikasi (impactSummary).',
-    '2. Perkirakan berapa persen (0-100) rencana/permintaan user sudah berhasil dikerjakan (planProgressPct) beserta alasan singkat (planProgressNote).',
-    '3. Cek apakah AI koding utama melenceng atau berhalusinasi (misal: klaim selesai padahal kode kurang, menyentuh file tak relevan, impor/file fiktif, atau PRE-CHECK LOKAL GAGAL). Isi alignmentStatus: "on_track" | "partial_drift" | "hallucinating" dan beri peringatan jujur di hallucinationWarning bila tidak on_track.',
-    '4. Untuk tiap file aktif (belum diterapkan / gagal), beri verdict: "approve" (aman disetujui), "review" (perlu dicek user), atau "reject" (tolak/minta perbaiki), plus risk dan tip singkat <=18 kata.',
-    '5. Tentukan recommendedOrder (file tipe/helper/hook lebih dulu sebelum komponen UI).',
-    '6. File bertanda [GUARDRAIL] adalah file sensitif (server/.env/package.json/lockfile): JANGAN beri verdict "approve" — gunakan "review" atau "reject" dan jelaskan risikonya. Temuan LINT LOKAL ber-severity ERROR hampir pasti berarti "reject".',
-    'Balas HANYA dalam JSON valid bahasa Indonesia:',
-    '{"workSummary":"...","impactSummary":"...","planProgressPct":60,"planProgressNote":"...","alignmentStatus":"on_track|partial_drift|hallucinating","hallucinationWarning":"","recommendedOrder":[1,2],"nextFocusOrder":1,"nextReason":"...","nextAction":"apply|fix_ai|fix_all|apply_all","items":[{"order":1,"verdict":"approve|review|reject","risk":"low|medium|high","tip":"..."}]}',
-  ].join('\n');
-
-  const userPrompt = buildCompactReviewPrompt(opts.summary, opts.workspaceFiles, opts.messages);
-
-  const payload: Record<string, unknown> = {
-    model: target.model,
-    stream: false,
-    temperature: 0.15,
-    max_tokens: 950,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-  };
-
-  const result = await sendOpenRouterPayload(
-    target.apiKey,
-    target.endpoint,
-    payload,
-    target.customHeaders,
-    { onChunk: () => {}, signal: opts.signal },
-    target.secretEnvName,
-    target.providerId,
-    60
-  );
-
-  const parsed = parseAdviceJson(result.content, opts.summary);
-  return {
-    ...parsed,
-    model: result.model || target.model,
-    promptTokens: result.usage?.promptTokens,
-    completionTokens: result.usage?.completionTokens,
-    totalTokens: result.usage?.totalTokens,
-    analyzedAt: Date.now(),
-  };
-}
-
-/**
- * Audit khusus untuk bagian Arsip Perbaikan (file yang SUDAH diterapkan ke workspace).
- */
-export async function runAssistantArchiveAudit(opts: {
-  assistantConfig: AssistantAiConfig;
-  activeConfig: OpenRouterConfig;
-  providers: AIProviderConfig[];
-  appliedItems: TrackedProposedChange[];
-  summary: ProposedChangesSummary;
-  workspaceFiles: WorkspaceFile[];
-  messages: ChatMessage[];
-  signal?: AbortSignal;
-}): Promise<AssistantArchiveAudit> {
-  const target = resolveAssistantTarget(opts.assistantConfig, opts.activeConfig, opts.providers);
-
-  if (!target.endpoint) throw new Error('Endpoint Asisten AI belum diisi.');
-  if (!target.model) throw new Error('Model Asisten AI belum ditentukan.');
-
-  const fileMap = new Map<string, WorkspaceFile>();
-  for (const f of opts.workspaceFiles) {
-    if (!f.deleted) fileMap.set(f.path, f);
-  }
-
-  const lines: string[] = [];
-  const goalContext = buildPlanGoalContext(opts.messages, opts.workspaceFiles);
-  if (goalContext) {
-    lines.push('RENCANA / PERMINTAAN USER:', goalContext, '');
-  }
-  lines.push(
-    `ARSIP PERBAIKAN YANG SUDAH DITERAPKAN (${opts.appliedItems.length} file, total usulan ${opts.summary.total}, masih belum=${opts.summary.pendingCount}, gagal=${opts.summary.failedCount}, ditolak=${opts.summary.rejectedCount}):`
-  );
-  for (const item of opts.appliedItems.slice(0, 14)) {
-    lines.push(`- #${item.order} [${item.edit.action}] ${item.edit.path}`);
-    lines.push(`  ${summarizeEditSnippet(item, fileMap)}`);
-  }
-
-  const systemPrompt = [
-    'Anda adalah Asisten Koding yang mengaudit arsip perubahan yang SUDAH diterapkan ke proyek.',
-    'Berikan evaluasi jujur dalam JSON valid bahasa Indonesia:',
-    '{"summary":"rangkuman perubahan yang sudah diterapkan","impactSummary":"dampak ke proyek","planProgressPct":75,"planProgressNote":"alasan progres %","alignmentStatus":"on_track|partial_drift|hallucinating","hallucinationWarning":"peringatan bila ada yang melenceng/kurang/halu","followUpSuggestions":["saran tindak lanjut 1","saran tindak lanjut 2"]}',
-  ].join('\n');
-
-  const result = await sendOpenRouterPayload(
-    target.apiKey,
-    target.endpoint,
-    {
-      model: target.model,
-      stream: false,
-      temperature: 0.15,
-      max_tokens: 750,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: lines.join('\n') },
-      ],
-    },
-    target.customHeaders,
-    { onChunk: () => {}, signal: opts.signal },
-    target.secretEnvName,
-    target.providerId,
-    60
-  );
-
-  const parsed = extractJsonObject(result.content);
-  const fallbackPct =
-    opts.summary.total > 0
-      ? Math.round((opts.appliedItems.length / opts.summary.total) * 100)
-      : 100;
-
-  return {
-    summary:
-      typeof parsed?.summary === 'string' && parsed.summary.trim()
-        ? parsed.summary.trim()
-        : result.content.trim().slice(0, 300) || 'Audit arsip selesai.',
-    impactSummary:
-      typeof parsed?.impactSummary === 'string' && parsed.impactSummary.trim()
-        ? parsed.impactSummary.trim()
-        : 'Seluruh perubahan di arsip sudah diterapkan ke workspace.',
-    planProgressPct: clampPct(parsed?.planProgressPct, fallbackPct),
-    planProgressNote:
-      typeof parsed?.planProgressNote === 'string' ? parsed.planProgressNote.trim() : '',
-    alignmentStatus: normalizeAlignment(parsed?.alignmentStatus),
-    hallucinationWarning:
-      typeof parsed?.hallucinationWarning === 'string'
-        ? parsed.hallucinationWarning.trim()
-        : '',
-    followUpSuggestions: Array.isArray(parsed?.followUpSuggestions)
-      ? parsed.followUpSuggestions
-          .filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
-          .slice(0, 5)
-      : [],
-    model: result.model || target.model,
-    totalTokens: result.usage?.totalTokens,
-    analyzedAt: Date.now(),
-  };
-}
-
-function normalizeResponseVerdict(raw: unknown, hasMissing: boolean, isConfirm: boolean): AssistantResponseVerdict {
-  if (raw === 'proceed' || raw === 'caution' || raw === 'clarify' || raw === 'halt') {
-    return raw;
-  }
-  if (hasMissing) return 'caution';
-  if (isConfirm) return 'clarify';
-  return 'proceed';
-}
-
-/**
- * Menganalisa ringkasan inti (hasil distilasi lokal) dari jawaban AI koding utama,
- * termasuk mendeteksi konfirmasi sebelum menulis kode dan potensi halu/melenceng.
- */
-export async function runAssistantResponseReview(opts: {
-  assistantConfig: AssistantAiConfig;
-  activeConfig: OpenRouterConfig;
-  providers: AIProviderConfig[];
-  digest: MainAiDigest;
-  messages: ChatMessage[];
-  signal?: AbortSignal;
-}): Promise<AssistantResponseReview> {
-  const target = resolveAssistantTarget(opts.assistantConfig, opts.activeConfig, opts.providers);
-
-  if (!target.endpoint) {
-    throw new Error('Endpoint Asisten AI belum diisi.');
-  }
-  if (!target.model) {
-    throw new Error('Model Asisten AI belum ditentukan.');
-  }
-
-  const userGoals = opts.messages
-    .filter((m) => m.role === 'user' && m.content.trim())
-    .slice(-2)
-    .map((m, i) => `Permintaan user ${i + 1}: ${m.content.replace(/\s+/g, ' ').trim().slice(0, 320)}`);
-
-  const lines: string[] = [];
-  if (userGoals.length > 0) {
-    lines.push('TUJUAN USER TERAKHIR:', ...userGoals, '');
-  }
-  lines.push(
-    `RINGKASAN JAWABAN AI UTAMA (dipadatkan dari ${opts.digest.originalChars} menjadi ${opts.digest.digestChars} karakter):`,
-    opts.digest.compactText
-  );
-
-  const systemPrompt = [
-    'Anda adalah Asisten Koding independen yang membaca RINGKASAN jawaban AI koding utama dan memberi laporan jujur, padat, & langsung ke inti untuk user.',
-    'Tugas Anda:',
-    '1. Jelaskan secara singkat apa maksud/jawaban AI utama (summary, max 2 kalimat).',
-    '2. Jika AI utama meminta konfirmasi sebelum menulis kode atau bertanya, tuliskan inti pertanyaannya di confirmationPrompt.',
-    '3. Beri verdict: "proceed" (aman dilanjutkan), "caution" (hati-hati/ada risiko), "clarify" (perlu perjelas dulu), atau "halt" (hentikan karena salah arah/halu).',
-    '4. Tulis recommendation konkret untuk user (1-2 kalimat) apa yang sebaiknya dilakukan sekarang.',
-    '5. Deteksi apakah AI utama melenceng, berputar-putar, mengada-ada, atau menyebut file yang tidak ada: alignmentStatus ("on_track"|"partial_drift"|"hallucinating") + hallucinationWarning jika tidak on_track.',
-    '6. Perkirakan progres dari rencana user (planProgressPct 0-100) + alasan singkat (planProgressNote).',
-    '7. Jika AI menunggu konfirmasi & verdict="proceed"|"caution", isi suggestedReply singkat siap kirim (mis. "Setuju, lanjutkan..."), selain itu kosong "".',
-    'Balas HANYA dalam JSON valid bahasa Indonesia:',
-    '{"summary":"...","confirmationPrompt":"","verdict":"proceed|caution|clarify|halt","recommendation":"...","alignmentStatus":"on_track|partial_drift|hallucinating","hallucinationWarning":"","planProgressPct":40,"planProgressNote":"...","suggestedReply":""}',
-  ].join('\n');
-
-  const result = await sendOpenRouterPayload(
-    target.apiKey,
-    target.endpoint,
-    {
-      model: target.model,
-      stream: false,
-      temperature: 0.15,
-      max_tokens: 550,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: lines.join('\n') },
-      ],
-    },
-    target.customHeaders,
-    { onChunk: () => {}, signal: opts.signal },
-    target.secretEnvName,
-    target.providerId,
-    45
-  );
-
-  const parsed = extractJsonObject(result.content);
-  const hasMissing = opts.digest.missingFileMentions.length > 0;
-  const isConfirm = opts.digest.kind === 'confirmation';
-  const fallbackPct = opts.digest.kind === 'proposed_edits' ? 65 : isConfirm ? 25 : 45;
-
-  const summary =
-    typeof parsed?.summary === 'string' && parsed.summary.trim()
-      ? parsed.summary.trim()
-      : result.content.trim().slice(0, 260) || opts.digest.headline;
-
-  const confirmationPrompt =
-    typeof parsed?.confirmationPrompt === 'string' && parsed.confirmationPrompt.trim()
-      ? parsed.confirmationPrompt.trim()
-      : opts.digest.confirmationQuestion;
-
-  const recommendation =
-    typeof parsed?.recommendation === 'string' && parsed.recommendation.trim()
-      ? parsed.recommendation.trim()
-      : isConfirm
-      ? 'Periksa rencana AI di atas lalu tekan Setujui & Lanjutkan bila sudah sesuai.'
-      : 'Lanjutkan sesuai rencana jika penjelasan AI utama sudah cocok dengan kebutuhan Anda.';
-
-  const alignmentStatus = normalizeAlignment(parsed?.alignmentStatus);
-  const hallucinationWarning =
-    typeof parsed?.hallucinationWarning === 'string'
-      ? parsed.hallucinationWarning.trim()
-      : hasMissing
-      ? `Path tidak ditemukan di workspace: ${opts.digest.missingFileMentions.join(', ')}.`
-      : '';
-
-  return {
-    sourceMessageId: opts.digest.messageId,
-    mode: 'ai',
-    kind: opts.digest.kind,
-    summary,
-    confirmationPrompt,
-    verdict: normalizeResponseVerdict(parsed?.verdict, hasMissing, isConfirm),
-    recommendation,
-    alignmentStatus,
-    hallucinationWarning,
-    planProgressPct: clampPct(parsed?.planProgressPct, fallbackPct),
-    planProgressNote:
-      typeof parsed?.planProgressNote === 'string' ? parsed.planProgressNote.trim() : '',
-    suggestedReply:
-      typeof parsed?.suggestedReply === 'string' && parsed.suggestedReply.trim()
-        ? parsed.suggestedReply.trim()
-        : opts.digest.pendingAction?.suggestedPrompt || '',
-    keyPoints: opts.digest.keyPoints,
-    originalChars: opts.digest.originalChars,
-    digestChars: opts.digest.digestChars,
-    model: result.model || target.model,
-    totalTokens: result.usage?.totalTokens,
-    analyzedAt: Date.now(),
-  };
-}
-
+// ── Follow-up ────────────────────────────────────────────────
 export interface AssistantFollowUpTurn {
   role: 'user' | 'assistant';
   content: string;
 }
 
-export interface AssistantFollowUpResult {
+interface AssistantRunBase {
+  assistantConfig: AssistantAiConfig;
+  activeConfig: OpenRouterConfig;
+  providers: AIProviderConfig[];
+  signal: AbortSignal;
+}
+
+interface AssistantCallResult {
   content: string;
   model: string;
   totalTokens?: number;
 }
 
+// ── Utilitas ─────────────────────────────────────────────────
+function clampPct(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function clampText(value: unknown, fallback = ''): string {
+  return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+}
+
+function clampStringArray(value: unknown, max = 6): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+    .map((v) => v.trim())
+    .slice(0, max);
+}
+
 /**
- * Tanya-jawab follow-up di dalam Laporan Review AI: user bertanya "kenapa #4
- * ditolak?" atau minta perbaikan — asisten MENJELASKAN (bukan menulis kode).
- * Konteks dikirim hemat: laporan review terakhir + digest jawaban utama +
- * maksimal 6 giliran percakapan sebelumnya. Bukan JSON — jawaban teks biasa;
- * jika user minta perbaikan, asisten mengakhiri dengan baris "PROMPT: ..."
- * yang bisa dikirim user ke chat utama lewat satu klik.
+ * Ekstrak objek JSON dari keluaran model yang mungkin dibungkus pagar markdown,
+ * teks pembuka, atau catatan penutup. Mengambil dari '{' pertama ke '}' terakhir.
  */
-export async function runAssistantFollowUp(opts: {
-  assistantConfig: AssistantAiConfig;
-  activeConfig: OpenRouterConfig;
-  providers: AIProviderConfig[];
-  question: string;
-  itemOrder?: number;
-  advice: AssistantAiAdvice | null;
-  digest: MainAiDigest | null;
-  history: AssistantFollowUpTurn[];
-  queueStats: { total: number; pending: number; failed: number; applied: number; rejected: number };
-  signal?: AbortSignal;
-}): Promise<AssistantFollowUpResult> {
-  const target = resolveAssistantTarget(opts.assistantConfig, opts.activeConfig, opts.providers);
-  if (!target.endpoint) throw new Error('Endpoint Asisten AI belum diisi.');
-  if (!target.model) throw new Error('Model Asisten AI belum ditentukan.');
+function extractJsonObject(raw: string): Record<string, unknown> {
+  const text = raw.replace(/```(?:json)?/gi, '').trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) {
+    throw new Error('Model tidak mengembalikan JSON yang valid.');
+  }
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    throw new Error('JSON dari model tidak dapat diurai.');
+  }
+}
 
-  const q = opts.queueStats;
-  const lines: string[] = [
-    `STATUS ANTREAN: total=${q.total}, menunggu=${q.pending}, gagal=${q.failed}, diterapkan=${q.applied}, ditolak=${q.rejected}`,
-  ];
-
-  if (opts.advice) {
-    lines.push(
-      '',
-      'LAPORAN REVIEW TERAKHIR:',
-      `- Ringkasan: ${opts.advice.workSummary}`,
-      `- Dampak: ${opts.advice.impactSummary}`,
-      `- Progres rencana: ${opts.advice.planProgressPct}% (${opts.advice.planProgressNote})`,
-      `- Status: ${opts.advice.alignmentStatus}${
-        opts.advice.hallucinationWarning ? ` — ${opts.advice.hallucinationWarning}` : ''
-      }`,
-      `- Langkah berikutnya: ${opts.advice.nextReason}`
-    );
-    if (opts.advice.items.length > 0) {
-      lines.push('Verdict per file:');
-      for (const it of opts.advice.items) {
-        lines.push(`- #${it.order}: ${it.verdict} (risiko ${it.risk}) — ${it.tip}`);
-      }
+/** Ekor pesan assistant terakhir sebagai konteks mentah (dipotong agar hemat token). */
+function tailOfLastAssistantMessage(messages: ChatMessage[], limit = 1_200): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'assistant' && m.content.trim()) {
+      const text = m.content.trim();
+      return text.length > limit ? `${text.slice(0, limit)}\n…(dipotong)` : text;
     }
   }
+  return '';
+}
 
-  if (opts.digest) {
-    lines.push('', 'RINGKASAN JAWABAN AI UTAMA TERAKHIR:', opts.digest.compactText.slice(0, 900));
-  }
-
-  if (opts.itemOrder != null) {
-    lines.push('', `FOKUS PERTANYAAN: item #${opts.itemOrder} — jawab langsung tentang item ini.`);
-  }
-
-  if (opts.history.length > 0) {
-    lines.push('', 'RIWAYAT TANYA-JAWAB SEBELUMNYA (maks 6 giliran terakhir):');
-    for (const t of opts.history) {
-      lines.push(
-        `${t.role === 'user' ? 'User' : 'Asisten'}: ${t.content.replace(/\s+/g, ' ').slice(0, 240)}`
-      );
-    }
-  }
-
-  lines.push('', `PERTANYAAN USER: ${opts.question}`);
-
-  const systemPrompt = [
-    'Anda adalah Asisten Koding (reviewer) yang menjawab pertanyaan user tentang laporan review, verdict per file, dan hasil kerja AI koding utama.',
-    'Aturan WAJIB:',
-    '1. Jawab dalam bahasa Indonesia, maksimal 120 kata, padat dan langsung ke inti.',
-    '2. Peran Anda menjelaskan & menyarankan — JANGAN menghasilkan blok file/patch/kode besar; menulis kode adalah tugas AI koding utama.',
-    '3. Jujur: bila data tidak cukup untuk menjawab, katakan apa yang perlu user periksa (mis. buka tab Diff pada file terkait).',
-    '4. Jika user meminta perbaikan pada file tertentu, AKHIRI jawaban dengan SATU baris berformat:',
-    '   PROMPT: <perintah singkat siap dikirim ke AI koding utama, sebutkan path file & masalahnya>',
-    '   Selain untuk kasus permintaan perbaikan itu, JANGAN menulis baris PROMPT:.',
+/** Ringkasan antrean perubahan untuk konteks prompt. */
+function buildQueueContext(summary: ProposedChangesSummary): string {
+  const lines = summary.items.slice(0, 12).map((item) => {
+    const edit = item.edit;
+    const patchInfo =
+      edit.action === 'patch'
+        ? `patch (${edit.patches?.length || 0} blok)`
+        : edit.action === 'delete'
+          ? 'hapus file'
+          : 'tulis/ubah penuh';
+    const failInfo =
+      item.status === 'partial'
+        ? ` — sebagian gagal (${edit.failedPatchCount ?? 0} blok tidak cocok)`
+        : item.status === 'failed'
+          ? ` — gagal: ${edit.applyError || 'tanpa pesan'}`
+          : '';
+    return `#${item.order} [${item.status}] ${edit.path} · ${patchInfo}${failInfo}`;
+  });
+  return [
+    `Total usulan: ${summary.total} (menunggu ${summary.pendingCount}, gagal ${summary.failedCount}, sebagian ${summary.partialCount}, diterapkan ${summary.appliedCount}, ditolak ${summary.rejectedCount}).`,
+    lines.length > 0 ? 'Daftar:' : 'Daftar: (kosong)',
+    ...lines,
   ].join('\n');
+}
 
-  const result = await sendOpenRouterPayload(
+/**
+ * Susun payload ringkas dari digest jawaban AI utama.
+ * Hanya memakai field MainAiDigest yang stabil, sehingga tidak rapuh terhadap
+ * perubahan internal digest.
+ */
+function buildDigestPrompt(digest: MainAiDigest, messages: ChatMessage[]): string {
+  const parts: string[] = [
+    `Jenis jawaban: ${digest.kind}`,
+    `Inti: ${digest.headline}`,
+  ];
+  if (digest.keyPoints.length > 0) {
+    parts.push('Poin penting:', ...digest.keyPoints.map((p) => `- ${p}`));
+  }
+  if (digest.confirmationQuestion) {
+    parts.push(`Konfirmasi/pertanyaan AI: ${digest.confirmationQuestion}`);
+  }
+  if (digest.mentionedFiles.length > 0) {
+    parts.push(`File terkait: ${digest.mentionedFiles.join(', ')}`);
+  }
+  if (digest.missingFileMentions.length > 0) {
+    parts.push(`PERINGATAN path tidak ditemukan di workspace: ${digest.missingFileMentions.join(', ')}`);
+  }
+  if (digest.proposedEditCount > 0) {
+    parts.push(`Jumlah usulan edit file: ${digest.proposedEditCount}`);
+  }
+  const tail = tailOfLastAssistantMessage(messages);
+  if (tail) {
+    parts.push('--- Cuplikan jawaban AI utama ---', tail);
+  }
+  return parts.join('\n');
+}
+
+// ── Inti panggilan model ─────────────────────────────────────
+async function callAssistant(
+  args: AssistantRunBase & {
+    system: string;
+    user: string;
+    maxTokens: number;
+  }
+): Promise<AssistantCallResult> {
+  const { assistantConfig, activeConfig, providers, signal } = args;
+  const target = resolveAssistantTarget(assistantConfig, activeConfig, providers);
+
+  if (!target.baseUrl) {
+    throw new Error(
+      'Sumber model Asisten belum terkonfigurasi. Pilih provider chat utama, profil tersimpan, atau isi endpoint kustom.'
+    );
+  }
+  if (!target.model) {
+    throw new Error('Model Asisten belum dipilih. Isi nama model pada pengaturan Asisten Koding.');
+  }
+
+  const payload: Record<string, unknown> = {
+    model: target.model,
+    messages: [
+      { role: 'system', content: args.system },
+      { role: 'user', content: args.user },
+    ],
+    temperature: 0.2,
+    max_tokens: args.maxTokens,
+    stream: false,
+  };
+
+  const res = await sendOpenRouterPayload(
     target.apiKey,
-    target.endpoint,
-    {
-      model: target.model,
-      stream: false,
-      temperature: 0.3,
-      max_tokens: 400,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: lines.join('\n') },
-      ],
-    },
-    target.customHeaders,
-    { onChunk: () => {}, signal: opts.signal },
+    buildChatEndpointFromBase(target.baseUrl),
+    payload,
+    {},
+    { onChunk: () => {}, signal },
     target.secretEnvName,
     target.providerId,
-    45
+    activeConfig.serverTimeoutSec
   );
 
   return {
-    content: result.content.trim(),
-    model: result.model || target.model,
-    totalTokens: result.usage?.totalTokens,
+    content: res.content,
+    model: res.model || target.model,
+    totalTokens: res.usage?.totalTokens,
   };
 }
 
+const SYSTEM_REVIEWER =
+  'Anda adalah Asisten Koding KodeSync: reviewer independen yang kritis, ringkas, dan berbasis bukti. ' +
+  'Anda TIDAK menulis kode dan TIDAK mengusulkan perubahan file. Tugas Anda menilai pekerjaan AI koding utama. ' +
+  'Jangan mengarang nama file, fungsi, atau hasil yang tidak ada pada konteks. ' +
+  'Selalu balas dengan SATU objek JSON valid saja, tanpa teks lain dan tanpa pagar markdown.';
+
+// ── 1. Analisa antrean perubahan ─────────────────────────────
+export async function runAssistantAiAnalysis(
+  args: AssistantRunBase & {
+    summary: ProposedChangesSummary;
+    workspaceFiles: { path: string }[];
+    messages: ChatMessage[];
+  }
+): Promise<AssistantAiAdvice> {
+  const knownPaths = args.workspaceFiles.map((f) => f.path).join(', ') || '(workspace kosong)';
+  const user = [
+    'Tugaskan: analisa antrean usulan perubahan AI koding utama dan tentukan langkah berikutnya.',
+    '',
+    buildQueueContext(args.summary),
+    '',
+    `Path yang tersedia di workspace: ${knownPaths}`,
+    '',
+    'Balas dengan JSON persis berformat ini:',
+    JSON.stringify({
+      summary: 'rangkuman 1 kalimat',
+      workSummary: 'apa yang dikerjakan AI utama',
+      impactSummary: 'dampak teknis perubahan',
+      planProgressPct: 0,
+      planProgressNote: 'catatan progres 1 kalimat',
+      alignmentStatus: 'on_track | partial_drift | hallucinating',
+      hallucinationWarning: 'kosongkan bila tidak ada; sebutkan path/kontradiksi mencurigakan bila ada',
+      recommendedOrder: [1],
+      nextFocusOrder: 1,
+      nextReason: 'alasan singkat',
+      nextAction: 'apply | fix_ai | fix_all | apply_all',
+      items: [
+        { order: 1, tip: 'saran per item', risk: 'low | medium | high', verdict: 'approve | review | reject' },
+      ],
+    }),
+  ].join('\n');
+
+  const result = await callAssistant({
+    assistantConfig: args.assistantConfig,
+    activeConfig: args.activeConfig,
+    providers: args.providers,
+    signal: args.signal,
+    system: SYSTEM_REVIEWER,
+    user,
+    maxTokens: MAX_OUTPUT_TOKENS.analysis,
+  });
+
+  const parsed = extractJsonObject(result.content);
+  const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+  const items: AssistantAiItemAdvice[] = rawItems
+    .map((raw): AssistantAiItemAdvice | null => {
+      const o = raw as Record<string, unknown>;
+      const order = Number(o.order);
+      if (!Number.isFinite(order)) return null;
+      const risk = String(o.risk);
+      const verdict = String(o.verdict);
+      return {
+        order: Math.round(order),
+        tip: clampText(o.tip, 'Tinjau manual sebelum diterapkan.'),
+        risk: risk === 'high' || risk === 'medium' ? risk : 'low',
+        verdict:
+          verdict === 'approve' || verdict === 'reject' ? verdict : 'review',
+      };
+    })
+    .filter((v): v is AssistantAiItemAdvice => v !== null);
+
+  const nextFocus = Number(parsed.nextFocusOrder);
+  const nextAction = String(parsed.nextAction);
+
+  return {
+    summary: clampText(parsed.summary, 'Analisa antrean selesai.'),
+    workSummary: clampText(parsed.workSummary, clampText(parsed.summary, 'Tidak ada ringkasan.')),
+    impactSummary: clampText(parsed.impactSummary),
+    planProgressPct: clampPct(parsed.planProgressPct),
+    planProgressNote: clampText(parsed.planProgressNote),
+    alignmentStatus:
+      parsed.alignmentStatus === 'hallucinating' || parsed.alignmentStatus === 'partial_drift'
+        ? parsed.alignmentStatus
+        : 'on_track',
+    hallucinationWarning: clampText(parsed.hallucinationWarning),
+    recommendedOrder: clampStringArray(parsed.recommendedOrder)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v))
+      .map((v) => Math.round(v)),
+    nextFocusOrder: Number.isFinite(nextFocus) ? Math.round(nextFocus) : null,
+    nextReason: clampText(parsed.nextReason),
+    nextAction:
+      nextAction === 'fix_ai' || nextAction === 'fix_all' || nextAction === 'apply_all'
+        ? nextAction
+        : 'apply',
+    items,
+    model: result.model,
+    promptTokens: undefined,
+    completionTokens: undefined,
+    totalTokens: result.totalTokens,
+    analyzedAt: Date.now(),
+  };
+}
+
+// ── 2. Audit arsip perubahan diterapkan ───────────────────────
+export async function runAssistantArchiveAudit(
+  args: AssistantRunBase & {
+    appliedItems: TrackedProposedChange[];
+    summary: ProposedChangesSummary;
+    workspaceFiles: { path: string }[];
+    messages: ChatMessage[];
+  }
+): Promise<AssistantArchiveAudit> {
+  const appliedLines = args.appliedItems
+    .slice(0, 12)
+    .map((i) => `#${i.order} ${i.edit.path} (${i.edit.action})`)
+    .join('\n');
+  const user = [
+    'Tugaskan: audit arsip perubahan yang SUDAH diterapkan ke workspace.',
+    'Nilai konsistensi, risiko regresi, dan apakah masih ada pekerjaan tersisa.',
+    '',
+    appliedLines || '(arsip kosong)',
+    '',
+    `Sisa antrean: ${args.summary.unresolvedItems.length} item belum tuntas.`,
+    '',
+    'Balas dengan JSON persis berformat ini:',
+    JSON.stringify({
+      summary: 'rangkuman audit 1-2 kalimat',
+      impactSummary: 'dampak jangka panjang',
+      planProgressPct: 0,
+      planProgressNote: 'catatan progres',
+      alignmentStatus: 'on_track | partial_drift | hallucinating',
+      hallucinationWarning: 'kosongkan bila tidak ada',
+      followUpSuggestions: ['saran lanjutan konkret'],
+    }),
+  ].join('\n');
+
+  const result = await callAssistant({
+    assistantConfig: args.assistantConfig,
+    activeConfig: args.activeConfig,
+    providers: args.providers,
+    signal: args.signal,
+    system: SYSTEM_REVIEWER,
+    user,
+    maxTokens: MAX_OUTPUT_TOKENS.audit,
+  });
+
+  const parsed = extractJsonObject(result.content);
+  return {
+    summary: clampText(parsed.summary, 'Audit arsip selesai.'),
+    impactSummary: clampText(parsed.impactSummary),
+    planProgressPct: clampPct(parsed.planProgressPct),
+    planProgressNote: clampText(parsed.planProgressNote),
+    alignmentStatus:
+      parsed.alignmentStatus === 'hallucinating' || parsed.alignmentStatus === 'partial_drift'
+        ? parsed.alignmentStatus
+        : 'on_track',
+    hallucinationWarning: clampText(parsed.hallucinationWarning),
+    followUpSuggestions: clampStringArray(parsed.followUpSuggestions, 4),
+    model: result.model,
+    totalTokens: result.totalTokens,
+    analyzedAt: Date.now(),
+  };
+}
+
+// ── 3. Tanya-jawab follow-up ─────────────────────────────────
+export async function runAssistantFollowUp(
+  args: AssistantRunBase & {
+    question: string;
+    itemOrder?: number;
+    advice: AssistantAiAdvice | null;
+    digest: MainAiDigest | null;
+    history: AssistantFollowUpTurn[];
+    queueStats: {
+      total: number;
+      pending: number;
+      failed: number;
+      applied: number;
+      rejected: number;
+    };
+  }
+): Promise<AssistantCallResult> {
+  const contextLines: string[] = [
+    `Antrean: total ${args.queueStats.total}, menunggu ${args.queueStats.pending}, gagal ${args.queueStats.failed}, diterapkan ${args.queueStats.applied}, ditolak ${args.queueStats.rejected}.`,
+  ];
+  if (args.itemOrder) contextLines.push(`Pertanyaan menyangkut item #${args.itemOrder}.`);
+  if (args.advice) {
+    contextLines.push(
+      `Analisa terakhir: ${args.advice.workSummary} (progres ${args.advice.planProgressPct}%).`
+    );
+  }
+  if (args.digest) {
+    contextLines.push(`Jawaban AI utama terakhir: ${args.digest.headline}`);
+  }
+
+  const historyBlock = args.history
+    .map((t) => `${t.role === 'user' ? 'User' : 'Asisten'}: ${t.content}`)
+    .join('\n');
+
+  const user = [
+    'Jawab pertanyaan pengguna tentang pekerjaan koding ini secara ringkas dan praktis.',
+    'Boleh memberi langkah konkret, tetapi JANGAN menulis blok kode lengkap atau mengusulkan file.',
+    '',
+    contextLines.join('\n'),
+    historyBlock ? `\nRiwayat percakapan:\n${historyBlock}` : '',
+    `\nPertanyaan: ${args.question}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return callAssistant({
+    assistantConfig: args.assistantConfig,
+    activeConfig: args.activeConfig,
+    providers: args.providers,
+    signal: args.signal,
+    system:
+      'Anda adalah Asisten Koding KodeSync. Jawab ringkas, spesifik, berbasis konteks yang diberikan. ' +
+      'Jangan mengarang. Jawab dalam Bahasa Indonesia, tanpa pagar markdown kecuali benar-benar perlu.',
+    user,
+    maxTokens: MAX_OUTPUT_TOKENS.followUp,
+  });
+}
+
+// ── 4. Review jawaban AI utama ───────────────────────────────
+export async function runAssistantResponseReview(
+  args: AssistantRunBase & {
+    digest: MainAiDigest;
+    messages: ChatMessage[];
+  }
+): Promise<AssistantResponseReview> {
+  const user = [
+    'Tugaskan: review jawaban AI koding utama di bawah ini.',
+    'Nilai apakah jawabannya tepat sasaran, konsisten dengan konteks, dan bebas halusinasi.',
+    '',
+    buildDigestPrompt(args.digest, args.messages),
+    '',
+    'Balas dengan JSON persis berformat ini:',
+    JSON.stringify({
+      summary: 'ringkasan penilaian 1 kalimat',
+      verdict: 'proceed | caution | clarify | halt',
+      recommendation: 'SARAN KONKRET 1-2 kalimat: apa yang harus dilakukan user sekarang.',
+      alignmentStatus: 'on_track | partial_drift | hallucinating',
+      hallucinationWarning: 'kosongkan bila tidak ada',
+      planProgressPct: 0,
+      planProgressNote: 'catatan progres 1 kalimat',
+      keyPoints: ['poin inti jawaban AI utama'],
+      suggestedReply: 'draf balasan singkat untuk AI utama bila ia sedang menunggu konfirmasi',
+    }),
+  ].join('\n');
+
+  const result = await callAssistant({
+    assistantConfig: args.assistantConfig,
+    activeConfig: args.activeConfig,
+    providers: args.providers,
+    signal: args.signal,
+    system: SYSTEM_REVIEWER,
+    user,
+    maxTokens: MAX_OUTPUT_TOKENS.review,
+  });
+
+  const parsed = extractJsonObject(result.content);
+  const verdict = String(parsed.verdict);
+
+  return {
+    sourceMessageId: args.digest.messageId,
+    // WAJIB 'ai': tombol "Kirim saran ke AI utama" di ResponseReviewCard
+    // di-gate pada mode ini. Jangan pernah mengembalikan 'local' di sini.
+    mode: 'ai',
+    kind: args.digest.kind,
+    summary: clampText(parsed.summary, args.digest.headline),
+    confirmationPrompt: args.digest.confirmationQuestion,
+    verdict:
+      verdict === 'caution' || verdict === 'clarify' || verdict === 'halt'
+        ? verdict
+        : 'proceed',
+    // WAJIB non-empty: tombol kirim saran juga di-gate pada recommendation.trim().
+    recommendation: clampText(
+      parsed.recommendation,
+      'Tinjau poin inti jawaban AI utama, lalu terapkan perubahan yang aman lebih dahulu.'
+    ),
+    alignmentStatus:
+      parsed.alignmentStatus === 'hallucinating' || parsed.alignmentStatus === 'partial_drift'
+        ? parsed.alignmentStatus
+        : 'on_track',
+    hallucinationWarning: clampText(parsed.hallucinationWarning),
+    planProgressPct: clampPct(parsed.planProgressPct),
+    planProgressNote: clampText(parsed.planProgressNote),
+    suggestedReply: clampText(parsed.suggestedReply),
+    keyPoints: clampStringArray(parsed.keyPoints, 6),
+    originalChars: args.digest.originalChars,
+    digestChars: args.digest.digestChars,
+    model: result.model,
+    totalTokens: result.totalTokens,
+    analyzedAt: Date.now(),
+  };
+}

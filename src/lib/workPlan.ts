@@ -11,6 +11,10 @@ export interface WorkPlanStep {
   no: number;
   title: string;
   status: WorkPlanStepStatus;
+  /** Epoch saat tahap ini mulai dikerjakan (diisi markStepActive). */
+  startedAt?: number;
+  /** Epoch saat tahap ini ditandai selesai (diisi markStepDone). */
+  completedAt?: number;
 }
 
 export interface WorkPlan {
@@ -140,7 +144,7 @@ export function markStepActive(plan: WorkPlan, stepNo: number): WorkPlan {
     ...plan,
     steps: plan.steps.map((s) =>
       s.no === stepNo
-        ? { ...s, status: 'active' as const }
+        ? { ...s, status: 'active' as const, startedAt: Date.now() }
         : s.status === 'done'
           ? s
           : { ...s, status: 'pending' as const }
@@ -148,10 +152,17 @@ export function markStepActive(plan: WorkPlan, stepNo: number): WorkPlan {
   };
 }
 
+/** Tahap yang sedang dikerjakan (status 'active'), atau null bila plan belum dimulai. */
+export function activeStep(plan: WorkPlan): WorkPlanStep | null {
+  return plan.steps.find((s) => s.status === 'active') ?? null;
+}
+
 /** Tandai tahap `stepNo` selesai (done); tahap belum-done berikutnya menjadi active. */
 export function markStepDone(plan: WorkPlan, stepNo: number): WorkPlan {
   const steps = plan.steps.map((s) =>
-    s.no === stepNo ? { ...s, status: 'done' as const } : s
+    s.no === stepNo
+      ? { ...s, status: 'done' as const, completedAt: Date.now() }
+      : s
   );
   const nextIdx = steps.findIndex((s) => s.status !== 'done');
   return {

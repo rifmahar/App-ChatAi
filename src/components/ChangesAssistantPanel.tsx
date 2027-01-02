@@ -555,7 +555,9 @@ export function ChangesAssistantPanel({
           expanded={summary.pendingItems.length === 0}
           actualProgressPct={actualProgressPct}
           onApprovePendingAction={onApprovePendingAction}
+          onSendPromptToMainChat={onSendPromptToMainChat}
         />
+</parameter>
       </div>
 
       {/* ===================== DAFTAR PERUBAHAN ===================== */}
