@@ -447,3 +447,58 @@ export function writeDriveAutoSavePref(enabled: boolean): void {
     // Abaikan error storage
   }
 }
+
+export interface LocalChatCacheItem {
+  storageKey: string;
+  record: DriveChatHistoryRecord;
+}
+
+export function listLocalRepoChatCaches(_currentUserUsername?: string | null): LocalChatCacheItem[] {
+  try {
+    const results: LocalChatCacheItem[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith(LOCAL_CHAT_CACHE_PREFIX)) {
+        const raw = window.localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw) as Partial<DriveChatHistoryRecord>;
+          if (parsed && Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+            results.push({
+              storageKey: key,
+              record: {
+                version: 1,
+                app: 'KodeSync Studio',
+                repoFullName: normalizeRepoKey(parsed.repoFullName || 'local/workspace'),
+                branch: typeof parsed.branch === 'string' ? parsed.branch : 'main',
+                updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+                projectMemory: typeof parsed.projectMemory === 'string' ? parsed.projectMemory : '',
+                attachedPaths: Array.isArray(parsed.attachedPaths) ? parsed.attachedPaths : [],
+                messageCount: parsed.messages.length,
+                ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : undefined,
+                ownerUsername: typeof parsed.ownerUsername === 'string' ? parsed.ownerUsername : undefined,
+                ownerRole: parsed.ownerRole === 'admin' || parsed.ownerRole === 'user' ? parsed.ownerRole : undefined,
+                messages: parsed.messages,
+              },
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    results.sort((a, b) => b.record.updatedAt - a.record.updatedAt);
+    return results.slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+export function deleteLocalCacheByKey(storageKey: string): void {
+  try {
+    window.localStorage.removeItem(storageKey);
+  } catch {
+    // ignore
+  }
+}
+

@@ -41,6 +41,7 @@ import { useChatStream } from './hooks/useChatStream';
 import { useGitHubSync } from './hooks/useGitHubSync';
 import { useDriveChatSync } from './hooks/useDriveChatSync';
 import { useAssistantAi } from './hooks/useAssistantAi';
+import { deleteLocalCacheByKey } from './lib/googleDriveChat';
 import type { AssistantAiPanelBinding } from './components/ChangesAssistantPanel';
 import { TopBar } from './components/layout/TopBar';
 import { ToastStack } from './components/common/ToastStack';
@@ -833,6 +834,7 @@ export default function App() {
   // Penghitung token sesi chat AI utama (masuk + keluar, akumulasi seluruh pesan).
   // Dihitung dari pesan yang sudah di-debounce agar badge TopBar tidak memicu
   // render ulang pada tiap chunk streaming.
+  const [recentChatRefresh, setRecentChatRefresh] = useState(0);
   const sessionTokenUsage = useMemo(() => sumSessionTokenUsage(debouncedMessages), [debouncedMessages]);
   const contextUsage = useMemo(
     () =>
@@ -967,10 +969,30 @@ export default function App() {
                 onNewChat={() => {
                   driveChat.handleClearChatCache();
                   chat.clearMessages();
+                  setRecentChatRefresh((v) => v + 1);
                   if (window.innerWidth < 1024) setSidebarOpen(false);
                 }}
                 onCloseDrawer={() => setSidebarOpen(false)}
                 onOpenGitHubSettings={() => openSettings('github')}
+                currentUserUsername={auth.appUser?.username}
+                chatUpdateTrigger={chat.messages.length + recentChatRefresh}
+                onLoadChatHistory={(record) => {
+                  chat.replaceMessages(record.messages);
+                  pushToast({
+                    type: 'success',
+                    title: 'Riwayat chat dipulihkan',
+                    detail: `${record.messages.length} pesan dari riwayat lokal.`,
+                  });
+                  if (window.innerWidth < 1024) setSidebarOpen(false);
+                }}
+                onDeleteChatHistory={(storageKey) => {
+                  deleteLocalCacheByKey(storageKey);
+                  setRecentChatRefresh((v) => v + 1);
+                  pushToast({
+                    type: 'info',
+                    title: 'Riwayat chat dihapus dari lokal',
+                  });
+                }}
               />
             </div>
           </>

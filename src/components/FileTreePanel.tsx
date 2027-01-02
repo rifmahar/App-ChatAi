@@ -19,10 +19,12 @@ import {
 } from 'lucide-react';
 import type {
   ConnectedRepoState,
+  DriveChatHistoryRecord,
   FileChangeSummary,
   GitHubUser,
   WorkspaceFile,
 } from '../types';
+import { listLocalRepoChatCaches } from '../lib/googleDriveChat';
 
 interface FileTreePanelProps {
   files: WorkspaceFile[];
@@ -42,6 +44,10 @@ interface FileTreePanelProps {
   onNewChat: () => void;
   onCloseDrawer?: () => void;
   onOpenGitHubSettings: () => void;
+  onLoadChatHistory?: (record: DriveChatHistoryRecord) => void;
+  onDeleteChatHistory?: (storageKey: string) => void;
+  currentUserUsername?: string | null;
+  chatUpdateTrigger?: number;
 }
 
 interface TreeNode {
@@ -91,6 +97,10 @@ export function FileTreePanel(props: FileTreePanelProps) {
   const [showNewFileInput, setShowNewFileInput] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
   const [newFileError, setNewFileError] = useState('');
+
+  const recentChatHistories = useMemo(() => {
+    return listLocalRepoChatCaches(props.currentUserUsername);
+  }, [props.currentUserUsername, props.chatUpdateTrigger, props.files]);
 
   const changeMap = useMemo(() => {
     const map = new Map<string, FileChangeSummary>();
@@ -259,6 +269,53 @@ export function FileTreePanel(props: FileTreePanelProps) {
           </button>
         )}
       </div>
+
+      {/* Riwayat Chat Terbaru (3 Terakhir) */}
+      {recentChatHistories.length > 0 && (
+        <div className="border-b border-slate-200 px-3 pb-2 pt-1 dark:border-slate-800">
+          <div className="flex items-center justify-between pb-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            <span>Riwayat Chat Terbaru (3)</span>
+          </div>
+          <div className="space-y-1.5">
+            {recentChatHistories.map((item) => {
+              const lastMsg = item.record.messages[item.record.messages.length - 1];
+              const snippet = lastMsg?.content || `${item.record.messageCount} pesan`;
+              return (
+                <div
+                  key={item.storageKey}
+                  className="group/hist flex items-center justify-between gap-1.5 rounded-lg bg-white px-2.5 py-1.5 border border-slate-200/80 shadow-2xs hover:border-indigo-300 hover:bg-indigo-50/50 dark:border-slate-800 dark:bg-slate-950 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/60"
+                >
+                  <button
+                    type="button"
+                    onClick={() => props.onLoadChatHistory?.(item.record)}
+                    className="flex min-w-0 flex-1 flex-col text-left"
+                  >
+                    <div className="flex items-center gap-1">
+                      <span className="truncate text-[11.5px] font-medium text-slate-800 dark:text-slate-200">
+                        {item.record.repoFullName}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                        ({item.record.messageCount})
+                      </span>
+                    </div>
+                    <p className="truncate text-[10.5px] text-slate-500 dark:text-slate-400">
+                      {snippet}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onDeleteChatHistory?.(item.storageKey)}
+                    title="Hapus riwayat chat"
+                    className="rounded p-1 text-slate-400 opacity-60 transition-colors group-hover/hist:opacity-100 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Header File Explorer */}
       <div className="flex items-center justify-between gap-2 px-3 py-2">
