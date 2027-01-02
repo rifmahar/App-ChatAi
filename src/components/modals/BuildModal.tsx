@@ -254,7 +254,7 @@ export function BuildModal({
               {/* Design Skill — kartu live-preview CSS */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800">
                 <div className="flex items-center gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
-                  <Palette className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+                  <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                   <span className="text-[13px] font-semibold text-slate-900 dark:text-white">
                     Design Skill
                   </span>
@@ -272,8 +272,8 @@ export function BuildModal({
                         onClick={() => setSkillId(active ? '' : skill.id)}
                         className={`group flex flex-col items-stretch gap-2 rounded-xl border p-2 text-left transition-all ${
                           active
-                            ? 'border-violet-500 bg-violet-50 ring-1 ring-violet-500 dark:bg-violet-950/40'
-                            : 'border-slate-200 bg-white hover:border-violet-400 dark:border-slate-700 dark:bg-slate-950'
+                            ? 'border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500 dark:bg-indigo-950/40'
+                            : 'border-slate-200 bg-white hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950'
                         }`}
                       >
                         {/* Mini-preview: mock UI kecil yang ditata sesuai gaya */}

@@ -166,34 +166,3 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
 }
-
-/* Animasi proses penalaran & streaming AI (kompatibel Chrome 109 / Windows 7) */
-@keyframes kodesync-wave {
-  0%,
-  100% {
-    transform: scaleY(0.35);
-    opacity: 0.45;
-  }
-  50% {
-    transform: scaleY(1);
-    opacity: 1;
-  }
-}
-
-@keyframes kodesync-shimmer {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(260%);
-  }
-}
-
-.kodesync-wave-bar {
-  animation: kodesync-wave 1.15s ease-in-out infinite;
-  transform-origin: center bottom;
-}
-
-.kodesync-shimmer-bar {
-  animation: kodesync-shimmer 1.8s ease-in-out infinite;
-}

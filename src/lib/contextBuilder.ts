@@ -1,4 +1,5 @@
 import type {
+  ChatImageAttachment,
   ChatMessage,
   ContextMemoryLevel,
   ContextUsageInfo,
@@ -7,7 +8,31 @@ import type {
 } from '../types';
 import { buildSystemPromptWithInstructions, getTruncationReason } from './fileParser';
 import type { ReadFileRequest, SearchCodeRequest } from './fileParser';
+import { estimateImagesTokens, isValidRasterImageDataUrl } from './imageAttachment';
 import { extractPrdForContext, findPrdFile, PRD_PATH } from './prd';
+
+type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+type ChatMessageContent = string | ChatContentPart[];
+
+function buildMultimodalUserContent(
+  text: string,
+  images?: ChatImageAttachment[]
+): ChatMessageContent {
+  const validImages = (images || []).filter((img) => isValidRasterImageDataUrl(img.dataUrl));
+  if (validImages.length === 0) {
+    return text;
+  }
+  const safeText = text.trim() ? text : 'Tolong periksa dan analisa tangkapan layar berikut.';
+  return [
+    { type: 'text', text: safeText },
+    ...validImages.map((img) => ({
+      type: 'image_url' as const,
+      image_url: { url: img.dataUrl },
+    })),
+  ];
+}
 
 export interface BuildPayloadResult {
   payload: Record<string, unknown>;
@@ -258,13 +283,17 @@ export function normalizeServerTimeoutSec(val?: unknown): number {
   return Math.max(60, Math.min(600, Math.round(num)));
 }
 
+function hasMessageBody(m: ChatMessage): boolean {
+  return Boolean(m.content.trim() || (m.attachedImages && m.attachedImages.length > 0));
+}
+
 function selectHistoryWithinBudget(
   history: ChatMessage[],
   availableHistoryTokens: number,
   maxMessages?: number
 ): { included: ChatMessage[]; omitted: ChatMessage[]; omittedCount: number; usedTokens: number } {
   const valid = history.filter(
-    (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && m.content.trim()
+    (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && hasMessageBody(m)
   );
   const included: ChatMessage[] = [];
   let usedTokens = 0;
@@ -275,7 +304,8 @@ function selectHistoryWithinBudget(
       break;
     }
     const msg = valid[i];
-    const msgTokens = estimateTokens(msg.content) + 4;
+    const msgTokens =
+      estimateTokens(msg.content) + estimateImagesTokens(msg.attachedImages) + 4;
     if (included.length > 0 && usedTokens + msgTokens > availableHistoryTokens) {
       break;
     }
@@ -405,7 +435,8 @@ function resolveContextPlan(
   history: ChatMessage[],
   latestUserMessage: string,
   workspaceFiles: WorkspaceFile[],
-  attachedPaths: string[]
+  attachedPaths: string[],
+  draftImages: ChatImageAttachment[] = []
 ): ResolvedContextPlan {
   const memoryLevel = normalizeMemoryLevel(config.contextMemoryLevel);
   const maxContextTokens = Math.max(4_096, Math.min(1_000_000, config.maxContextTokens || 1_000_000));
@@ -429,7 +460,9 @@ function resolveContextPlan(
   const baseMemoryTokens = baseMemoryBlock ? estimateTokens(baseMemoryBlock) + 6 : 0;
   const indexTokens = indexText ? estimateTokens(indexText) + 8 : 0;
   const filesTokens = filesContextText ? estimateTokens(filesContextText) + 12 : 0;
-  const draftTokens = latestUserMessage.trim() ? estimateTokens(latestUserMessage) + 6 : 0;
+  const draftTextTokens = latestUserMessage.trim() ? estimateTokens(latestUserMessage) + 6 : 0;
+  const draftImageTokens = estimateImagesTokens(draftImages);
+  const draftTokens = draftTextTokens + draftImageTokens;
   const reservedOutput = Math.min(config.maxTokens || 16384, Math.floor(maxContextTokens * 0.2));
   const historyBudget = Math.max(
     0,
@@ -466,7 +499,7 @@ function resolveContextPlan(
     memoryLevel,
     includedMessageCount: included.length,
     totalMessageCount: history.filter(
-      (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && m.content.trim()
+      (m) => (m.role === 'user' || m.role === 'assistant') && !m.error && hasMessageBody(m)
     ).length,
     omittedMessageCount: omittedCount,
     percentUsed: Math.min(100, (totalTokens / maxContextTokens) * 100),
@@ -480,9 +513,17 @@ export function computeContextUsage(
   history: ChatMessage[],
   draftUserMessage: string,
   workspaceFiles: WorkspaceFile[],
-  attachedPaths: string[]
+  attachedPaths: string[],
+  draftImages: ChatImageAttachment[] = []
 ): ContextUsageInfo {
-  return resolveContextPlan(config, history, draftUserMessage, workspaceFiles, attachedPaths).usage;
+  return resolveContextPlan(
+    config,
+    history,
+    draftUserMessage,
+    workspaceFiles,
+    attachedPaths,
+    draftImages
+  ).usage;
 }
 
 export function buildOpenRouterPayload(
@@ -490,7 +531,8 @@ export function buildOpenRouterPayload(
   history: ChatMessage[],
   latestUserMessage: string,
   workspaceFiles: WorkspaceFile[],
-  attachedPaths: string[]
+  attachedPaths: string[],
+  latestImages: ChatImageAttachment[] = []
 ): BuildPayloadResult {
   // Parse custom headers
   let customHeaders: Record<string, string> = {};
@@ -524,9 +566,17 @@ export function buildOpenRouterPayload(
   if (filesContextText) contextSegments.push(`Isi file terlampir:\n\n${filesContextText}`);
   const combinedWorkspaceContext = contextSegments.join('\n\n');
 
+  const effectiveLatestText =
+    latestUserMessage.trim() || latestImages.length === 0
+      ? latestUserMessage
+      : 'Tolong periksa tangkapan layar berikut.';
   const userContentWithContext = combinedWorkspaceContext
-    ? `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${latestUserMessage}`
-    : latestUserMessage;
+    ? `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${effectiveLatestText}`
+    : effectiveLatestText;
+  const multimodalLatestContent = buildMultimodalUserContent(
+    userContentWithContext,
+    latestImages
+  );
 
   // Rencana konteks (budget token, riwayat yang disertakan, dan system prompt final)
   // dihitung sekali lewat resolveContextPlan — sebelumnya logika ini duplikat di
@@ -536,7 +586,8 @@ export function buildOpenRouterPayload(
     history,
     latestUserMessage,
     workspaceFiles,
-    attachedPaths
+    attachedPaths,
+    latestImages
   );
 
   if (config.mode === 'raw') {
@@ -553,7 +604,10 @@ export function buildOpenRouterPayload(
 
     const historyMessages = included.map((m) => ({
       role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content,
+      content:
+        m.role === 'assistant'
+          ? m.content
+          : buildMultimodalUserContent(m.content, m.attachedImages),
     }));
     const historyJson = JSON.stringify(historyMessages);
 
@@ -562,6 +616,9 @@ export function buildOpenRouterPayload(
       if (typeof val === 'string') {
         if (val.trim() === '{{CHAT_HISTORY}}') {
           return historyMessages;
+        }
+        if (val.trim() === '{{USER_MESSAGE}}' && typeof multimodalLatestContent !== 'string') {
+          return multimodalLatestContent;
         }
         return val
           .replaceAll('{{SYSTEM_PROMPT}}', systemPromptFull)
@@ -606,21 +663,24 @@ export function buildOpenRouterPayload(
     }
   }
 
-  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: ChatMessageContent }> = [
     { role: 'system', content: systemPromptFull },
   ];
 
   for (const m of included) {
     messages.push({
       role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content,
+      content:
+        m.role === 'assistant'
+          ? m.content
+          : buildMultimodalUserContent(m.content, m.attachedImages),
     });
   }
 
-  if (latestUserMessage.trim()) {
+  if (latestUserMessage.trim() || latestImages.length > 0) {
     messages.push({
       role: 'user',
-      content: userContentWithContext,
+      content: multimodalLatestContent,
     });
   }
 
@@ -647,6 +707,37 @@ export function createCompactPayloadPreview(payload: Record<string, unknown>): s
         return {
           ...msg,
           content: `${msg.content.slice(0, 3500)}\n\n... [diringkas ${formatByteSize(msg.content.length - 3500)} untuk pratinjau UI agar browser tetap ringan] ...`,
+        };
+      }
+      if (Array.isArray(msg.content)) {
+        return {
+          ...msg,
+          content: msg.content.map((part) => {
+            if (!part || typeof part !== 'object') return part;
+            const partObj = part as Record<string, unknown>;
+            if (partObj.type === 'text' && typeof partObj.text === 'string' && partObj.text.length > 6000) {
+              return {
+                ...partObj,
+                text: `${partObj.text.slice(0, 3500)}\n\n... [diringkas ${formatByteSize(partObj.text.length - 3500)} untuk pratinjau UI] ...`,
+              };
+            }
+            if (
+              partObj.type === 'image_url' &&
+              partObj.image_url &&
+              typeof partObj.image_url === 'object'
+            ) {
+              const imgObj = partObj.image_url as Record<string, unknown>;
+              if (typeof imgObj.url === 'string' && imgObj.url.startsWith('data:image/')) {
+                return {
+                  type: 'image_url',
+                  image_url: {
+                    url: `[gambar tangkapan layar base64 · ${formatByteSize(imgObj.url.length)} · diringkas untuk pratinjau UI]`,
+                  },
+                };
+              }
+            }
+            return part;
+          }),
         };
       }
       return msg;
@@ -743,7 +834,10 @@ export function buildContinuationPayload(
   const combinedWorkspaceContext = contextSegments.join('\n\n');
 
   const rawMessages = Array.isArray(baseResult.payload.messages)
-    ? ([...baseResult.payload.messages] as Array<{ role: 'system' | 'user' | 'assistant'; content: string }>)
+    ? ([...baseResult.payload.messages] as Array<{
+        role: 'system' | 'user' | 'assistant';
+        content: ChatMessageContent;
+      }>)
     : [];
 
   // Pisahkan pesan lanjutan di akhir, selipkan konteks workspace ke pesan user terakhir sebelum lanjutan,
@@ -758,10 +852,33 @@ export function buildContinuationPayload(
       }
     }
     if (lastUserIdx !== -1) {
-      rawMessages[lastUserIdx] = {
-        ...rawMessages[lastUserIdx],
-        content: `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${rawMessages[lastUserIdx].content}`,
-      };
+      const targetContent = rawMessages[lastUserIdx].content;
+      if (typeof targetContent === 'string') {
+        rawMessages[lastUserIdx] = {
+          ...rawMessages[lastUserIdx],
+          content: `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${targetContent}`,
+        };
+      } else if (Array.isArray(targetContent)) {
+        const textPartIdx = targetContent.findIndex((p) => p.type === 'text');
+        const nextParts: ChatContentPart[] =
+          textPartIdx !== -1
+            ? targetContent.map((part, idx) =>
+                idx === textPartIdx && part.type === 'text'
+                  ? {
+                      type: 'text',
+                      text: `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:\n${part.text}`,
+                    }
+                  : part
+              )
+            : [
+                { type: 'text', text: `${combinedWorkspaceContext}\n\n---\n\nPermintaan pengguna:` },
+                ...targetContent,
+              ];
+        rawMessages[lastUserIdx] = {
+          ...rawMessages[lastUserIdx],
+          content: nextParts,
+        };
+      }
     } else {
       rawMessages.push({
         role: 'user',

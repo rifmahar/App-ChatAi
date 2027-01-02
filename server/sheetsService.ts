@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const SHEETS_HEADER_ROW = [
   'ID',
@@ -27,12 +29,50 @@ interface CachedServiceToken {
   email: string;
 }
 
+const SHEETS_DATA_DIR = path.resolve(process.cwd(), '.data');
+const SHEETS_CONFIG_FILE = path.resolve(SHEETS_DATA_DIR, 'sheets-config.json');
+
 const globalSheetsStore = globalThis as typeof globalThis & {
   __kodesyncSheetsToken?: CachedServiceToken | null;
   __kodesyncSheetApiKeys?: Map<string, string>;
   __kodesyncSheetKeysLoaded?: boolean;
   __kodesyncSpreadsheetIdOverride?: string | null;
+  __kodesyncSpreadsheetIdLoaded?: boolean;
 };
+
+function loadPersistedSpreadsheetIdOnce(): void {
+  if (globalSheetsStore.__kodesyncSpreadsheetIdLoaded) return;
+  globalSheetsStore.__kodesyncSpreadsheetIdLoaded = true;
+  try {
+    if (!fs.existsSync(SHEETS_CONFIG_FILE)) return;
+    const raw = fs.readFileSync(SHEETS_CONFIG_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { spreadsheetId?: unknown };
+    if (typeof parsed.spreadsheetId === 'string' && SPREADSHEET_ID_REGEX.test(parsed.spreadsheetId)) {
+      globalSheetsStore.__kodesyncSpreadsheetIdOverride = parsed.spreadsheetId;
+    }
+  } catch {
+    // Abaikan bila file tidak bisa dibaca
+  }
+}
+
+function savePersistedSpreadsheetId(spreadsheetId: string | null): void {
+  try {
+    if (!spreadsheetId) {
+      if (fs.existsSync(SHEETS_CONFIG_FILE)) fs.unlinkSync(SHEETS_CONFIG_FILE);
+      return;
+    }
+    fs.mkdirSync(SHEETS_DATA_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      SHEETS_CONFIG_FILE,
+      JSON.stringify({ spreadsheetId, updatedAt: new Date().toISOString() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+  } catch {
+    // Tetap jalan di memori bila filesystem read-only
+  }
+}
+
+loadPersistedSpreadsheetIdOnce();
 
 function getSheetApiKeyCache(): Map<string, string> {
   if (!globalSheetsStore.__kodesyncSheetApiKeys) {
@@ -257,6 +297,7 @@ export function setRuntimeSpreadsheetId(rawInput: string): {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     globalSheetsStore.__kodesyncSpreadsheetIdOverride = null;
+    savePersistedSpreadsheetId(null);
     getSheetApiKeyCache().clear();
     globalSheetsStore.__kodesyncSheetKeysLoaded = false;
     return { ok: true, spreadsheetId: extractSpreadsheetIdServer(process.env['GOOGLE_SHEETS_SPREADSHEET_ID'] || '') };
@@ -269,6 +310,7 @@ export function setRuntimeSpreadsheetId(rawInput: string): {
     };
   }
   globalSheetsStore.__kodesyncSpreadsheetIdOverride = parsed;
+  savePersistedSpreadsheetId(parsed);
   getSheetApiKeyCache().clear();
   globalSheetsStore.__kodesyncSheetKeysLoaded = false;
   return { ok: true, spreadsheetId: parsed };

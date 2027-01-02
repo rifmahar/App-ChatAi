@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import {
   Code2,
   FileDiff,
+  ListChecks,
   Paperclip,
   RotateCcw,
   Sparkles,
@@ -11,10 +12,15 @@ import {
 import type { FailedPatchBlockInfo, ProposedFileEdit, WorkspaceFile } from '../types';
 import { computeLineDiff, detectLanguageFromPath } from '../lib/diff';
 import { applyPatchBlocksToContent } from '../lib/fileParser';
+import type { ProposedChangesSummary, RightPanelTab } from '../lib/changesTracker';
+import {
+  ChangesAssistantPanel,
+  type AssistantAiPanelBinding,
+} from './ChangesAssistantPanel';
 
 interface EditorAndDiffPanelProps {
-  activeTab: 'editor' | 'diff';
-  onChangeTab: (tab: 'editor' | 'diff') => void;
+  activeTab: RightPanelTab;
+  onChangeTab: (tab: RightPanelTab) => void;
   activeFile: WorkspaceFile | null;
   previewEdit: ProposedFileEdit | null;
   onClearPreviewEdit: () => void;
@@ -23,6 +29,16 @@ interface EditorAndDiffPanelProps {
     edit: ProposedFileEdit,
     liveFailedBlocks?: FailedPatchBlockInfo[]
   ) => void;
+  changesSummary: ProposedChangesSummary;
+  assistantAi: AssistantAiPanelBinding;
+  onApplyTrackedEdit: (messageId: string, edit: ProposedFileEdit) => void;
+  onApplyBatchItems: (items: Array<{ messageId: string; edit: ProposedFileEdit }>) => void;
+  onRejectEdit: (messageId: string, editId: string) => void;
+  onRestoreRejectedEdit: (messageId: string, editId: string) => void;
+  onRequestAiFixMultiplePatches: (edits: ProposedFileEdit[]) => void;
+  onPreviewTrackedEdit: (edit: ProposedFileEdit) => void;
+  onApprovePendingAction?: (prompt: string, targetFiles: string[]) => void;
+  onJumpToChatEdit?: (msgId: string, editId: string) => void;
   isStreaming: boolean;
   isAttached: boolean;
   onToggleAttach: (path: string) => void;
@@ -131,12 +147,47 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
     props.activeFile !== null &&
     (props.activeFile.baseContent === null ||
       props.activeFile.content !== props.activeFile.baseContent);
+  const { changesSummary } = props;
+  const unresolvedCount = changesSummary.unresolvedItems.length;
+  const failedOrPartialCount = changesSummary.failedCount + changesSummary.partialCount;
+  const badgeCount = unresolvedCount > 0 ? unresolvedCount : changesSummary.total;
 
   return (
     <section className="flex h-full min-w-0 flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-      {/* Header tabs — bersih hanya Editor dan Diff */}
+      {/* Header tabs — Perubahan, Editor, dan Diff */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
         <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+          <button
+            type="button"
+            onClick={() => props.onChangeTab('changes')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+              props.activeTab === 'changes'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-indigo-600 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+            }`}
+          >
+            <ListChecks className="h-3.5 w-3.5" />
+            <span>Perubahan</span>
+            {badgeCount > 0 ? (
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+                  props.activeTab === 'changes'
+                    ? 'bg-slate-100 text-slate-800 dark:bg-white/20 dark:text-white'
+                    : failedOrPartialCount > 0
+                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                    : unresolvedCount > 0
+                    ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200'
+                    : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                }`}
+              >
+                {badgeCount}
+              </span>
+            ) : props.assistantAi.latestDigest?.kind === 'confirmation' ? (
+              <span className="h-2 w-2 rounded-full bg-amber-500" title="AI utama menunggu konfirmasi" />
+            ) : props.assistantAi.isReviewingResponse || props.assistantAi.isAnalyzing ? (
+              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" title="Asisten sedang menganalisa" />
+            ) : null}
+          </button>
           <button
             type="button"
             onClick={() => props.onChangeTab('editor')}
@@ -162,7 +213,7 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          {props.activeFile && (
+          {props.activeTab !== 'changes' && props.activeFile && (
             <span className="truncate font-mono text-[11.5px] text-slate-500 dark:text-slate-400">
               {detectLanguageFromPath(props.activeFile.path)}
             </span>
@@ -177,6 +228,24 @@ export function EditorAndDiffPanel(props: EditorAndDiffPanelProps) {
           </button>
         </div>
       </div>
+
+      {/* Panel Perubahan & Asisten Koding */}
+      {props.activeTab === 'changes' && (
+        <ChangesAssistantPanel
+          summary={props.changesSummary}
+          assistantAi={props.assistantAi}
+          isStreaming={props.isStreaming}
+          onPreviewEdit={props.onPreviewTrackedEdit}
+          onApplyEdit={props.onApplyTrackedEdit}
+          onApplyBatchItems={props.onApplyBatchItems}
+          onRejectEdit={props.onRejectEdit}
+          onRestoreRejectedEdit={props.onRestoreRejectedEdit}
+          onRequestAiFixPatch={(edit) => props.onRequestAiFixPatch(edit)}
+          onRequestAiFixMultiplePatches={props.onRequestAiFixMultiplePatches}
+          onApprovePendingAction={props.onApprovePendingAction}
+          onJumpToChatEdit={props.onJumpToChatEdit}
+        />
+      )}
 
       {/* Editor View */}
       {props.activeTab === 'editor' && (

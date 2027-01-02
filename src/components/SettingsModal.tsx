@@ -25,7 +25,8 @@ import type {
 import { formatTokenCount } from '../lib/api';
 import type { GlobalSheetsStatus } from '../lib/googleSheets';
 import { PilihProviderTab } from './settings/PilihProviderTab';
-import { ProviderEngineTab } from './settings/ProviderEngineTab';
+import { ProviderEngineTab, type EngineSubTab } from './settings/ProviderEngineTab';
+import type { AssistantAiPanelBinding } from './ChangesAssistantPanel';
 import { GoogleSheetsTab } from './settings/GoogleSheetsTab';
 import { GitHubSyncTab } from './settings/GitHubSyncTab';
 import { ContextMemoryTab } from './settings/ContextMemoryTab';
@@ -70,6 +71,12 @@ interface SettingsModalProps {
   onLoadModels: () => void;
   livePayloadPreview: Record<string, unknown> | null;
   livePayloadError?: string;
+  // Provider Engine sub-tab & Asisten Koding Hybrid
+  engineSubTab: EngineSubTab;
+  onChangeEngineSubTab: (tab: EngineSubTab) => void;
+  assistantAi: AssistantAiPanelBinding;
+  onOpenChangesPanel?: () => void;
+  onSaveAssistantCustomToSheet?: (name: string) => void;
   // Context & Workspace
   contextUsage: ContextUsageInfo;
   totalWorkspaceFiles: number;
@@ -287,6 +294,12 @@ export function SettingsModal(props: SettingsModalProps) {
             onDeleteProvider={props.onDeleteProvider}
             onTestProviderRow={props.onTestProviderRow}
             hasUnsavedSheetChanges={props.hasUnsavedSheetChanges}
+            globalSheetsStatus={props.globalSheetsStatus}
+            activeSheetMeta={props.activeSheetMeta}
+            isSheetsBusy={props.isSheetsBusy}
+            sheetsBusyAction={props.sheetsBusyAction}
+            onLoadSheet={props.onLoadSheet}
+            onRequestSaveSheet={props.onRequestSaveSheet}
             onOpenSheetsTab={() => props.onChangeTab('sheets')}
             config={props.config}
             onUpdateConfig={props.onUpdateConfig}
@@ -296,6 +309,11 @@ export function SettingsModal(props: SettingsModalProps) {
             models={props.models}
             livePayloadPreview={props.livePayloadPreview}
             livePayloadError={props.livePayloadError}
+            activeSubTab={props.engineSubTab}
+            onChangeSubTab={props.onChangeEngineSubTab}
+            assistantAi={props.assistantAi}
+            onOpenChangesPanel={props.onOpenChangesPanel}
+            onSaveAssistantCustomToSheet={props.onSaveAssistantCustomToSheet}
           />
         )}
 

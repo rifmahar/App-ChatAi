@@ -10,17 +10,23 @@
  * - useGitHubSync (OAuth/PAT, repositori, branch, pull/push, draf commit AI)
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SettingsTab } from './types';
+import type { AIProviderConfig, SettingsTab } from './types';
 import {
   buildOpenRouterPayload,
   computeContextUsage,
   generateSessionMemorySummary,
 } from './lib/api';
 import {
+  isValidSecretEnvName,
+  normalizeSecretEnvName,
+  validateGatewayBaseUrl,
+} from './lib/providerHelpers';
+import {
   buildCompactPrdMemorySummary,
   buildPromptWithPrdReference,
   PRD_PATH,
 } from './lib/prd';
+import { collectProposedChanges, type RightPanelTab } from './lib/changesTracker';
 import type { SavePrdPayload } from './components/modals/PrdBuilderModal';
 import { CURATED_OPENROUTER_MODELS } from './data/starterWorkspace';
 import { useTheme } from './hooks/useTheme';
@@ -32,6 +38,8 @@ import { useProvidersAndSheets } from './hooks/useProvidersAndSheets';
 import { useChatStream } from './hooks/useChatStream';
 import { useGitHubSync } from './hooks/useGitHubSync';
 import { useDriveChatSync } from './hooks/useDriveChatSync';
+import { useAssistantAi } from './hooks/useAssistantAi';
+import type { AssistantAiPanelBinding } from './components/ChangesAssistantPanel';
 import { TopBar } from './components/layout/TopBar';
 import { ToastStack } from './components/common/ToastStack';
 import { ConfirmSaveSheetModal } from './components/modals/ConfirmSaveSheetModal';
@@ -40,6 +48,7 @@ import { FileTreePanel } from './components/FileTreePanel';
 import { ChatPanel } from './components/ChatPanel';
 import { EditorAndDiffPanel } from './components/EditorAndDiffPanel';
 import { SettingsModal } from './components/SettingsModal';
+import type { EngineSubTab } from './components/settings/ProviderEngineTab';
 import { ProviderModal } from './components/ProviderModal';
 import { LoginPage } from './components/LoginPage';
 import { NewBranchModal, NewRepoModal } from './components/GitHubModals';
@@ -59,16 +68,29 @@ export default function App() {
   // Navigasi layout & modal Pengaturan terpadu
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
-  const [rightTab, setRightTab] = useState<'editor' | 'diff'>('editor');
+  const [rightTab, setRightTab] = useState<RightPanelTab>('editor');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('openrouter');
+  const [engineSubTab, setEngineSubTab] = useState<EngineSubTab>('coding');
 
   const openSettings = useCallback((tab: SettingsTab): void => {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
 
-  const openEditorTab = useCallback((tab: 'editor' | 'diff'): void => {
+  const handleOpenAssistantEngineSettings = useCallback((): void => {
+    setEngineSubTab('assistant');
+    setSettingsTab('engine');
+    setSettingsOpen(true);
+  }, []);
+
+  const handleOpenChangesFromSettings = useCallback((): void => {
+    setSettingsOpen(false);
+    setRightTab('changes');
+    setEditorOpen(true);
+  }, []);
+
+  const openEditorTab = useCallback((tab: RightPanelTab): void => {
     setRightTab(tab);
     setEditorOpen(true);
   }, []);
@@ -120,6 +142,107 @@ export default function App() {
     onSelectDiffFile: workspace.handleSelectDiffFile,
     pushToast,
   });
+
+  const proposedChangesSummary = useMemo(
+    () => collectProposedChanges(chat.messages),
+    [chat.messages]
+  );
+
+  const assistantAi = useAssistantAi({
+    activeConfig: provState.config,
+    providers: provState.providers,
+    configuredSecrets: provState.configuredSecrets,
+    changesSummary: proposedChangesSummary,
+    messages: chat.messages,
+    isMainStreaming: chat.isStreaming,
+    workspaceFiles: workspace.files,
+    pushToast,
+  });
+
+  const assistantAiPanelBinding = useMemo<AssistantAiPanelBinding>(
+    () => ({
+      config: assistantAi.config,
+      updateConfig: assistantAi.updateConfig,
+      providers: provState.providers,
+      configuredSecrets: provState.configuredSecrets,
+      models: assistantAi.models,
+      keyInfo: assistantAi.keyInfo,
+      isLoadingModels: assistantAi.isLoadingModels,
+      onLoadModels: () => {
+        void assistantAi.loadModels();
+      },
+      isTesting: assistantAi.isTesting,
+      testStatus: assistantAi.testStatus,
+      testMessage: assistantAi.testMessage,
+      canTestConnection: assistantAi.canTestConnection,
+      onTestConnection: () => {
+        void assistantAi.testConnection();
+      },
+      isAnalyzing: assistantAi.isAnalyzing,
+      onRunAnalysis: () => {
+        void assistantAi.runAnalysis();
+      },
+      onStopAnalysis: assistantAi.stopAnalysis,
+      advice: assistantAi.advice,
+      onClearAdvice: assistantAi.clearAdvice,
+      error: assistantAi.error,
+      latestDigest: assistantAi.latestDigest,
+      responseReview: assistantAi.responseReview,
+      isReviewingResponse: assistantAi.isReviewingResponse,
+      responseReviewError: assistantAi.responseReviewError,
+      onRunResponseReview: () => {
+        void assistantAi.runResponseReview();
+      },
+      onStopResponseReview: assistantAi.stopResponseReview,
+      archiveAudit: assistantAi.archiveAudit,
+      isAuditingArchive: assistantAi.isAuditingArchive,
+      archiveAuditError: assistantAi.archiveAuditError,
+      onRunArchiveAudit: () => {
+        void assistantAi.runArchiveAudit();
+      },
+      onClearArchiveAudit: assistantAi.clearArchiveAudit,
+      sessionTokens: assistantAi.sessionTokens,
+      effectiveLabel: assistantAi.effectiveTarget?.label || 'Belum dikonfigurasi',
+      effectiveModel: assistantAi.effectiveTarget?.model || '',
+      onOpenEngineSettings: auth.isAdmin ? handleOpenAssistantEngineSettings : undefined,
+    }),
+    [
+      assistantAi.config,
+      assistantAi.updateConfig,
+      provState.providers,
+      provState.configuredSecrets,
+      assistantAi.models,
+      assistantAi.keyInfo,
+      assistantAi.isLoadingModels,
+      assistantAi.loadModels,
+      assistantAi.isTesting,
+      assistantAi.testStatus,
+      assistantAi.testMessage,
+      assistantAi.canTestConnection,
+      assistantAi.testConnection,
+      assistantAi.isAnalyzing,
+      assistantAi.runAnalysis,
+      assistantAi.stopAnalysis,
+      assistantAi.advice,
+      assistantAi.clearAdvice,
+      assistantAi.error,
+      assistantAi.latestDigest,
+      assistantAi.responseReview,
+      assistantAi.isReviewingResponse,
+      assistantAi.responseReviewError,
+      assistantAi.runResponseReview,
+      assistantAi.stopResponseReview,
+      assistantAi.archiveAudit,
+      assistantAi.isAuditingArchive,
+      assistantAi.archiveAuditError,
+      assistantAi.runArchiveAudit,
+      assistantAi.clearArchiveAudit,
+      assistantAi.sessionTokens,
+      assistantAi.effectiveTarget,
+      auth.isAdmin,
+      handleOpenAssistantEngineSettings,
+    ]
+  );
 
   const handleAfterPull = useCallback((): void => {
     setRightTab('editor');
@@ -318,16 +441,44 @@ export default function App() {
     setSidebarOpen((v) => !v);
   }, []);
 
+  const handleOpenChangesPanel = useCallback((): void => {
+    setRightTab('changes');
+    setEditorOpen(true);
+  }, []);
+
+  const handleJumpToChatEdit = useCallback((msgId: string, editId: string): void => {
+    const el =
+      document.getElementById(`proposed-edit-${msgId}-${editId}`) ||
+      document.getElementById(`proposed-edits-msg-${msgId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (window.innerWidth < 1024) setEditorOpen(false);
+    }
+  }, []);
+
   const handleToggleEditor = useCallback((): void => {
-    setEditorOpen((v) => !v);
+    setEditorOpen((open) => {
+      if (!open && collectProposedChanges(latestChatRef.current.messages).unresolvedItems.length > 0) {
+        setRightTab('changes');
+      }
+      return !open;
+    });
   }, []);
 
   const handleCloseEditor = useCallback((): void => {
     setEditorOpen(false);
   }, []);
 
+  const handleClearChatHistory = useCallback((): void => {
+    chat.clearMessages();
+    pushToast({
+      type: 'info',
+      title: 'Riwayat chat dihapus',
+    });
+  }, [chat.clearMessages, pushToast]);
+
   const handleOpenFilesDrawer = useCallback((): void => {
-    setSidebarOpen(true);
+    setSidebarOpen((v) => !v);
   }, []);
 
   const handleLogout = useCallback((): void => {
@@ -394,6 +545,86 @@ export default function App() {
   const handleRequestSaveSheet = useCallback((): void => {
     void provState.handleRequestSaveSheet();
   }, [provState.handleRequestSaveSheet]);
+
+  const handleSaveAssistantCustomToSheet = useCallback(
+    (rawName: string): void => {
+      if (!auth.isAdmin) return;
+      const urlCheck = validateGatewayBaseUrl(assistantAi.config.customEndpoint);
+      if (!urlCheck.ok) {
+        pushToast({ type: 'error', title: 'Base URL tidak valid', detail: urlCheck.error });
+        return;
+      }
+      const cleanSecret = normalizeSecretEnvName(assistantAi.config.secretEnvName || '');
+      if (!isValidSecretEnvName(cleanSecret)) {
+        pushToast({
+          type: 'error',
+          title: 'Nama Secret tidak valid',
+          detail: 'Gunakan huruf besar berakhiran _API_KEY (contoh: GROQ_API_KEY).',
+        });
+        return;
+      }
+      const trimmedKey = assistantAi.config.apiKey.trim();
+      const existing = provState.providers.find(
+        (p) => p.baseUrl.replace(/\/+$/, '') === urlCheck.cleanUrl.replace(/\/+$/, '')
+      );
+      if (!trimmedKey && !cleanSecret && !existing?.hasSheetApiKey) {
+        pushToast({
+          type: 'error',
+          title: 'API Key atau Secret belum diisi',
+          detail: 'Isi API Key atau nama Secret server sebelum menyimpan ke Provider & Sheet.',
+        });
+        return;
+      }
+
+      let fallbackName = 'Asisten Kustom';
+      try {
+        const host = new URL(urlCheck.cleanUrl).hostname.replace(/^www\./i, '');
+        if (host) fallbackName = `Asisten (${host})`;
+      } catch {
+        // biarkan fallbackName
+      }
+
+      const id = existing ? existing.id : `prov-assistant-${Date.now()}`;
+      const savedProvider: AIProviderConfig = {
+        id,
+        name: rawName.trim() || existing?.name || fallbackName,
+        baseUrl: urlCheck.cleanUrl,
+        apiKey: trimmedKey,
+        hasSheetApiKey: existing?.hasSheetApiKey,
+        sheetApiKeyMask: existing?.sheetApiKeyMask,
+        sheetKeyEncrypted: existing?.sheetKeyEncrypted,
+        sheetKeyIntegrity: existing?.sheetKeyIntegrity,
+        secretEnvName: cleanSecret || undefined,
+        model: assistantAi.config.model.trim() || existing?.model || '',
+        models: assistantAi.models.length > 0 ? assistantAi.models : existing?.models || [],
+        keyInfo: assistantAi.keyInfo || existing?.keyInfo || null,
+        lastTestOk: assistantAi.testStatus === 'ok' ? true : existing?.lastTestOk,
+      };
+
+      provState.handleSaveProvider(savedProvider, false);
+      // Arahkan asisten ke profil tersimpan & bersihkan API Key kustom di memori
+      assistantAi.updateConfig({
+        providerSource: id,
+        apiKey: '',
+        customEndpoint: '',
+        secretEnvName: undefined,
+      });
+    },
+    [
+      auth.isAdmin,
+      assistantAi.config.customEndpoint,
+      assistantAi.config.secretEnvName,
+      assistantAi.config.apiKey,
+      assistantAi.config.model,
+      assistantAi.models,
+      assistantAi.keyInfo,
+      assistantAi.testStatus,
+      assistantAi.updateConfig,
+      provState.providers,
+      provState.handleSaveProvider,
+      pushToast,
+    ]
+  );
 
   const handleStartGitHubOAuth = useCallback((): void => {
     void github.handleStartGitHubOAuth();
@@ -488,6 +719,7 @@ export default function App() {
   // jadi lebih stabil dan memo() di panel utama tetap efektif.
   const debouncedMessages = useDebouncedValue(chat.messages, 400);
   const debouncedChatInput = useDebouncedValue(chat.chatInput, 250);
+  const debouncedChatImages = useDebouncedValue(chat.chatImages, 200);
   const contextUsage = useMemo(
     () =>
       computeContextUsage(
@@ -495,7 +727,8 @@ export default function App() {
         debouncedMessages,
         debouncedChatInput,
         workspace.files,
-        workspace.attachedPaths
+        workspace.attachedPaths,
+        debouncedChatImages
       ),
     [
       provState.config,
@@ -503,6 +736,7 @@ export default function App() {
       debouncedChatInput,
       workspace.files,
       workspace.attachedPaths,
+      debouncedChatImages,
     ]
   );
 
@@ -524,7 +758,8 @@ export default function App() {
             chat.messages,
             chat.chatInput || 'Contoh pesan pengguna',
             workspace.files,
-            workspace.attachedPaths
+            workspace.attachedPaths,
+            chat.chatImages
           )
         : null,
     [
@@ -535,6 +770,7 @@ export default function App() {
       chat.chatInput,
       workspace.files,
       workspace.attachedPaths,
+      chat.chatImages,
     ]
   );
 
@@ -579,6 +815,9 @@ export default function App() {
         modelName={provState.config.model}
         connectedRepo={github.connectedRepo}
         changeCount={workspace.changes.length}
+        hasChatHistory={chat.messages.length > 0}
+        isStreaming={chat.isStreaming}
+        onClearChat={handleClearChatHistory}
         user={auth.appUser}
         onOpenSettings={openSettings}
         onLogout={handleLogout}
@@ -625,6 +864,8 @@ export default function App() {
           messages={chat.messages}
           inputValue={chat.chatInput}
           onInputChange={chat.setChatInput}
+          attachedImages={chat.chatImages}
+          onAttachedImagesChange={chat.setChatImages}
           onSendMessage={chat.handleSendMessage}
           onRetryMessage={chat.handleRetryMessage}
           onContinueMessage={chat.handleContinueMessage}
@@ -643,12 +884,16 @@ export default function App() {
           onClearAttachedFiles={workspace.handleClearAttachedFiles}
           onActivateLightweightSandbox={handleActivateLightweightSandbox}
           onSelectModel={handleSelectModel}
+          sidebarOpen={sidebarOpen}
           onOpenFilesDrawer={handleOpenFilesDrawer}
           onOpenSettingsTab={openSettings}
           onPreviewProposedEdit={chat.handlePreviewProposedEdit}
           onApplyProposedEdit={chat.handleApplyProposedEdit}
           onApplyAllEdits={chat.handleApplyAllEdits}
           onRequestAiFixPatch={chat.handleRequestAiFixPatch}
+          onRequestAiFixMultiplePatches={chat.handleRequestAiFixMultiplePatches}
+          onOpenChangesPanel={handleOpenChangesPanel}
+          onApprovePendingAction={chat.handleApprovePendingAction}
           driveConnected={driveChat.driveConnected}
           driveMode={driveChat.driveMode}
           driveOwnerLabel={auth.appUser ? `@${auth.appUser.username} · ${auth.appUser.role}` : undefined}
@@ -675,6 +920,16 @@ export default function App() {
                 onClearPreviewEdit={handleClearPreviewEdit}
                 onApplyPreviewEdit={handleApplyPreviewEdit}
                 onRequestAiFixPatch={chat.handleRequestAiFixPatch}
+                changesSummary={proposedChangesSummary}
+                assistantAi={assistantAiPanelBinding}
+                onApplyTrackedEdit={chat.handleApplyProposedEdit}
+                onApplyBatchItems={chat.handleApplyBatchTrackedEdits}
+                onRejectEdit={chat.handleRejectProposedEdit}
+                onRestoreRejectedEdit={chat.handleRestoreRejectedEdit}
+                onRequestAiFixMultiplePatches={chat.handleRequestAiFixMultiplePatches}
+                onPreviewTrackedEdit={chat.handlePreviewProposedEdit}
+                onApprovePendingAction={chat.handleApprovePendingAction}
+                onJumpToChatEdit={handleJumpToChatEdit}
                 isStreaming={chat.isStreaming}
                 isAttached={
                   workspace.activeFilePath
@@ -732,6 +987,11 @@ export default function App() {
           livePayloadBuild && !livePayloadBuild.error ? livePayloadBuild.payload : null
         }
         livePayloadError={livePayloadBuild?.error ?? ''}
+        engineSubTab={engineSubTab}
+        onChangeEngineSubTab={setEngineSubTab}
+        assistantAi={assistantAiPanelBinding}
+        onOpenChangesPanel={handleOpenChangesFromSettings}
+        onSaveAssistantCustomToSheet={handleSaveAssistantCustomToSheet}
         contextUsage={settingsContextUsage}
         totalWorkspaceFiles={workspace.totalWorkspaceFiles}
         attachedFileCount={workspace.attachedPaths.length}

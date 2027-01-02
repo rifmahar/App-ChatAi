@@ -3,9 +3,10 @@
  * loop pembacaan file Sandbox (<read_file>), kelanjutan respons terpotong,
  * penyimpanan catatan memori Lv.3, serta penerapan edit penuh/parsial.
  */
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import type {
+  ChatImageAttachment,
   ChatMessage,
   FailedPatchBlockInfo,
   OpenRouterConfig,
@@ -16,6 +17,7 @@ import type {
 import {
   buildContinuationPayload,
   buildOpenRouterPayload,
+  buildWorkspaceContextText,
   computeDynamicSandboxBudget,
   createCompactPayloadPreview,
   formatReadFileSlice,
@@ -28,6 +30,7 @@ import {
 } from '../lib/api';
 import {
   buildFixFailedPatchPrompt,
+  buildFixFailedPatchesBatchPrompt,
   extractMemoryNotes,
   extractProposedEdits,
   extractReadFileRequestsDetailed,
@@ -35,6 +38,7 @@ import {
   getTruncationReason,
   stitchContinuedOutput,
 } from '../lib/fileParser';
+import { collectProposedChanges, type RightPanelTab } from '../lib/changesTracker';
 import type { PushToastFn } from './useToasts';
 
 /**
@@ -80,7 +84,7 @@ export interface UseChatStreamOptions {
   setPreviewEdit: (edit: ProposedFileEdit | null) => void;
   applyEditToWorkspace: (edit: ProposedFileEdit) => ApplyWorkspaceEditResult;
   openSettings: (tab: SettingsTab) => void;
-  onOpenEditorTab: (tab: 'editor' | 'diff') => void;
+  onOpenEditorTab: (tab: RightPanelTab) => void;
   onSelectDiffFile: (path: string) => void;
   pushToast: PushToastFn;
 }
@@ -101,7 +105,12 @@ export function useChatStream({
   pushToast,
 }: UseChatStreamOptions) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [chatInput, setChatInput] = useState('');
+  const [chatImages, setChatImages] = useState<ChatImageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // Guard berbasis ref: mencegah pengiriman ganda (mis. Enter + klik, atau retry
@@ -183,7 +192,8 @@ export function useChatStream({
     const isContinuation = Boolean(baseContent);
     const finalRaw = isContinuation ? stitchContinuedOutput(baseContent, result.content) : result.content;
     const { cleanContent, newlySavedNotes } = commitMemoryNotesFromContent(finalRaw);
-    const proposedEdits = extractProposedEdits(cleanContent).map((e) =>
+    const validWorkspacePaths = new Set(files.filter((f) => !f.deleted).map((f) => f.path));
+    const proposedEdits = extractProposedEdits(cleanContent, validWorkspacePaths).map((e) =>
       prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
     );
     // Bersihkan tag instruksi <read_file> agar tidak tampil sebagai teks mentah.
@@ -260,6 +270,7 @@ export function useChatStream({
     }
   ) => {
     const { baseContent = '', continuationBuffer = '', prevAppliedKeys, isContinuation = false } = opts;
+    const validWorkspacePaths = new Set(files.filter((f) => !f.deleted).map((f) => f.path));
     if (err instanceof Error && err.name === 'AbortError') {
       setMessages((prev) =>
         prev.map((m) => {
@@ -268,7 +279,7 @@ export function useChatStream({
             const merged = continuationBuffer
               ? stitchContinuedOutput(baseContent, continuationBuffer)
               : m.content;
-            const partialEdits = extractProposedEdits(merged).map((e) =>
+            const partialEdits = extractProposedEdits(merged, validWorkspacePaths).map((e) =>
               prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
             );
             return {
@@ -286,7 +297,7 @@ export function useChatStream({
               content: 'Respons dihentikan sebelum model mengirimkan jawaban.',
             };
           }
-          const partialEdits = extractProposedEdits(m.content);
+          const partialEdits = extractProposedEdits(m.content, validWorkspacePaths);
           return {
             ...m,
             content: toDisplayContent(m.content),
@@ -307,7 +318,7 @@ export function useChatStream({
       const merged = isContinuation
         ? stitchContinuedOutput(baseContent, partialContent)
         : partialContent;
-      const partialEdits = extractProposedEdits(merged).map((e) =>
+      const partialEdits = extractProposedEdits(merged, validWorkspacePaths).map((e) =>
         prevAppliedKeys?.has(`${e.action}:${e.path}`) ? { ...e, applied: true } : e
       );
 
@@ -342,10 +353,15 @@ export function useChatStream({
   const handleSendMessage = async (
     overrideText?: string,
     baseHistory?: ChatMessage[],
-    overrideAttachedPaths?: string[]
+    overrideAttachedPaths?: string[],
+    overrideImages?: ChatImageAttachment[]
   ): Promise<void> => {
-    const text = (overrideText ?? chatInput).trim();
-    if (!text || isStreamingRef.current) return;
+    const rawText = (overrideText ?? chatInput).trim();
+    const effectiveImages =
+      overrideImages ?? (overrideText === undefined ? chatImages : []);
+    if ((!rawText && effectiveImages.length === 0) || isStreamingRef.current) return;
+
+    const text = rawText || 'Tolong periksa tangkapan layar berikut.';
 
     if (!activeConfigHasAuth) {
       openSettings('openrouter');
@@ -366,7 +382,8 @@ export function useChatStream({
       historySnapshot,
       text,
       files,
-      effectiveAttached
+      effectiveAttached,
+      effectiveImages
     );
     if (built.error) {
       openSettings('openrouter');
@@ -383,6 +400,7 @@ export function useChatStream({
       // pada autoIncludeWorkspaceContext) agar Retry/Lanjutkan memakai konteks yang
       // sama — `??` pada pembacaan attachedFiles tidak menangani array kosong.
       attachedFiles: [...effectiveAttached],
+      ...(effectiveImages.length > 0 ? { attachedImages: [...effectiveImages] } : {}),
     };
 
     const assistantId = `a-${Date.now()}`;
@@ -400,6 +418,9 @@ export function useChatStream({
     setMessages([...historySnapshot, userMsg, assistantMsg]);
     if (overrideText === undefined) {
       setChatInput('');
+    }
+    if (overrideText === undefined && overrideImages === undefined) {
+      setChatImages([]);
     }
     setIsStreaming(true);
     isStreamingRef.current = true;
@@ -449,7 +470,8 @@ export function useChatStream({
             historySnapshot,
             currentPromptText,
             files,
-            workingAttached
+            workingAttached,
+            effectiveImages
           );
           if (currentBuilt.error) {
             throw new Error(currentBuilt.error);
@@ -516,7 +538,7 @@ export function useChatStream({
           break;
         }
 
-        const proposedSoFar = extractProposedEdits(result.content);
+        const proposedSoFar = extractProposedEdits(result.content, validWorkspacePaths);
         if (proposedSoFar.length > 0) {
           finalResult = result;
           break;
@@ -827,14 +849,15 @@ export function useChatStream({
     const prevUserMsg =
       errIdx > 0 && messages[errIdx - 1].role === 'user' ? messages[errIdx - 1] : null;
     const promptText = (errMsg.retryPrompt || prevUserMsg?.content || '').trim();
-    if (!promptText) return;
+    const retryImages = prevUserMsg?.attachedImages ?? [];
+    if (!promptText && retryImages.length === 0) return;
 
     const retryAttached = prevUserMsg?.attachedFiles ?? attachedPaths;
     const cleanedHistory = prevUserMsg
       ? [...messages.slice(0, errIdx - 1), ...messages.slice(errIdx + 1)]
       : [...messages.slice(0, errIdx), ...messages.slice(errIdx + 1)];
 
-    void handleSendMessage(promptText, cleanedHistory, retryAttached);
+    void handleSendMessage(promptText, cleanedHistory, retryAttached, retryImages);
   };
 
   const syncProposedEditResult = (
@@ -877,53 +900,80 @@ export function useChatStream({
   };
 
   const handleApplyProposedEdit = (messageId: string, edit: ProposedFileEdit): void => {
+    if (edit.rejected) {
+      pushToast({
+        type: 'info',
+        title: `${edit.path} berstatus ditolak`,
+        detail: 'Buka kembali usulan di panel Asisten Koding jika ingin menerapkannya.',
+      });
+      return;
+    }
     const res = applyEditToWorkspace(edit);
     if (!res.ok) {
       syncProposedEditResult(edit.id, res);
+      onOpenEditorTab('changes');
       pushToast({
         type: 'error',
         title: `Gagal menerapkan ke ${edit.path}`,
-        detail: res.error || 'Blok kode tidak cocok dengan isi file saat ini.',
+        detail: `${res.error || 'Blok kode tidak cocok dengan isi file saat ini.'} Buka tab Perubahan untuk minta AI perbaiki.`,
       });
       return;
     }
     const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.id === messageId
-          ? {
-              ...m,
-              proposedEdits: m.proposedEdits?.map((e) =>
-                e.id === edit.id
-                  ? {
-                      ...e,
-                      applied: true,
-                      partialApplied: isPartial,
-                      appliedPatchCount: res.appliedPatches,
-                      failedPatchCount: res.failedPatches ?? 0,
-                      failedBlocks: isPartial ? res.failedBlocks : undefined,
-                      applyError: isPartial ? res.error : undefined,
-                    }
-                  : e
-              ),
-            }
-          : m
-      )
+    const nextMessages = messagesRef.current.map((m) =>
+      m.id === messageId
+        ? {
+            ...m,
+            proposedEdits: m.proposedEdits?.map((e) =>
+              e.id === edit.id
+                ? {
+                    ...e,
+                    applied: true,
+                    partialApplied: isPartial,
+                    appliedPatchCount: res.appliedPatches,
+                    failedPatchCount: res.failedPatches ?? 0,
+                    failedBlocks: isPartial ? res.failedBlocks : undefined,
+                    applyError: isPartial ? res.error : undefined,
+                  }
+                : e
+            ),
+          }
+        : m
     );
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
     setPreviewEdit(null);
-    onOpenEditorTab('diff');
+
+    const summary = collectProposedChanges(nextMessages);
+    const nextStep = summary.nextActionItem;
+
     if (isPartial) {
+      onOpenEditorTab('changes');
       pushToast({
         type: 'error',
         title: `Sebagian patch gagal di ${edit.path}`,
-        detail: `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek Diff'}).`,
+        detail: `${res.appliedPatches} blok diterapkan, ${res.failedPatches} blok tidak cocok (${res.error || 'cek tab Perubahan'}).`,
+      });
+    } else if (nextStep) {
+      onOpenEditorTab('changes');
+      const nextHint =
+        nextStep.status === 'pending'
+          ? `Berikutnya #${nextStep.order}: ${nextStep.edit.path} belum dijalankan.`
+          : `Berikutnya #${nextStep.order}: ${nextStep.edit.path} perlu diperbaiki.`;
+      pushToast({
+        type: 'success',
+        title: `Diterapkan ke ${edit.path} (${summary.appliedCount}/${summary.total})`,
+        detail: nextHint,
       });
     } else {
+      onOpenEditorTab('diff');
       pushToast({
         type: 'success',
         title: `Diterapkan ke ${edit.path}`,
         detail:
-          edit.action === 'patch' && res.appliedPatches
+          summary.total > 1
+            ? `Semua ${summary.total} perubahan selesai diterapkan. Tinjau Diff lalu Push saat siap.`
+            : edit.action === 'patch' && res.appliedPatches
             ? `${res.appliedPatches} blok patch diterapkan. Tinjau Diff lalu Push saat siap.`
             : 'Tinjau Diff lalu Push lewat Pengaturan GitHub saat siap.',
       });
@@ -931,7 +981,7 @@ export function useChatStream({
   };
 
   const handleApplyAllEdits = (messageId: string, edits: ProposedFileEdit[]): void => {
-    const pending = edits.filter((e) => !e.applied);
+    const pending = edits.filter((e) => !e.applied && !e.rejected);
     if (pending.length === 0) return; // Tidak ada yang perlu diterapkan; hindari toast "0 file berhasil".
     const resultById = new Map<string, ApplyWorkspaceEditResult>();
     let fullCount = 0;
@@ -985,22 +1035,152 @@ export function useChatStream({
       )
     );
     setPreviewEdit(null);
-    if (fullCount > 0 || partialPaths.length > 0) {
-      onOpenEditorTab('diff');
-    }
     if (failedPaths.length > 0 || partialPaths.length > 0) {
+      onOpenEditorTab('changes');
       const parts: string[] = [];
       if (partialPaths.length > 0) parts.push(`Sebagian gagal: ${partialPaths.join(', ')}`);
       if (failedPaths.length > 0) parts.push(`Gagal cocok: ${failedPaths.join(', ')}`);
       pushToast({
         type: 'error',
         title: `${fullCount} sukses penuh, ${partialPaths.length} sebagian, ${failedPaths.length} gagal`,
-        detail: parts.join(' · '),
+        detail: `${parts.join(' · ')} — dipandu di tab Perubahan.`,
+      });
+    } else {
+      if (fullCount > 0) onOpenEditorTab('diff');
+      pushToast({
+        type: 'success',
+        title: `${fullCount} file berhasil diterapkan`,
+      });
+    }
+  };
+
+  const handleApplyBatchTrackedEdits = (
+    items: Array<{ messageId: string; edit: ProposedFileEdit }>
+  ): void => {
+    const pending = items.filter((item) => !item.edit.applied && !item.edit.rejected);
+    if (pending.length === 0) return;
+
+    const resultByEditId = new Map<string, ApplyWorkspaceEditResult>();
+    const messageIdByEditId = new Map<string, string>();
+    let fullCount = 0;
+    const partialPaths: string[] = [];
+    const failedPaths: string[] = [];
+
+    for (const { messageId, edit } of pending) {
+      const res = applyEditToWorkspace(edit);
+      resultByEditId.set(edit.id, res);
+      messageIdByEditId.set(edit.id, messageId);
+      if (!res.ok) {
+        failedPaths.push(edit.path);
+      } else if (res.failedPatches && res.failedPatches > 0) {
+        partialPaths.push(`${edit.path} (${res.failedPatches} gagal)`);
+      } else {
+        fullCount++;
+      }
+    }
+
+    const nextMessages = messagesRef.current.map((m) => ({
+      ...m,
+      proposedEdits: m.proposedEdits?.map((e) => {
+        const res = resultByEditId.get(e.id);
+        if (!res || messageIdByEditId.get(e.id) !== m.id) return e;
+        if (!res.ok) {
+          return {
+            ...e,
+            applied: false,
+            partialApplied: false,
+            appliedPatchCount: res.appliedPatches ?? 0,
+            failedPatchCount: res.failedPatches,
+            failedBlocks: res.failedBlocks,
+            applyError: res.error || 'Blok kode tidak cocok dengan isi file saat ini.',
+          };
+        }
+        const isPartial = Boolean(res.failedPatches && res.failedPatches > 0);
+        return {
+          ...e,
+          applied: true,
+          partialApplied: isPartial,
+          appliedPatchCount: res.appliedPatches,
+          failedPatchCount: res.failedPatches ?? 0,
+          failedBlocks: isPartial ? res.failedBlocks : undefined,
+          applyError: isPartial ? res.error : undefined,
+        };
+      }),
+    }));
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
+    setPreviewEdit(null);
+
+    if (failedPaths.length > 0 || partialPaths.length > 0) {
+      onOpenEditorTab('changes');
+      const parts: string[] = [];
+      if (partialPaths.length > 0) parts.push(`Sebagian gagal: ${partialPaths.join(', ')}`);
+      if (failedPaths.length > 0) parts.push(`Gagal cocok: ${failedPaths.join(', ')}`);
+      pushToast({
+        type: 'error',
+        title: `${fullCount} sukses penuh, ${partialPaths.length} sebagian, ${failedPaths.length} gagal`,
+        detail: `${parts.join(' · ')} — lanjutkan di tab Perubahan.`,
       });
     } else {
       pushToast({
         type: 'success',
         title: `${fullCount} file berhasil diterapkan`,
+      });
+    }
+  };
+
+  const handleRejectProposedEdit = (messageId: string, editId: string): void => {
+    let rejectedPath = '';
+    const nextMessages = messagesRef.current.map((m) =>
+      m.id === messageId
+        ? {
+            ...m,
+            proposedEdits: m.proposedEdits?.map((e) => {
+              if (e.id !== editId || e.applied) return e;
+              rejectedPath = e.path;
+              return {
+                ...e,
+                rejected: true,
+                applyError: undefined,
+                failedBlocks: undefined,
+              };
+            }),
+          }
+        : m
+    );
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
+    setPreviewEdit(null);
+    if (rejectedPath) {
+      pushToast({
+        type: 'info',
+        title: `Perubahan ${rejectedPath} ditolak`,
+        detail: 'Tidak akan diterapkan atau diproses. Anda bisa membukanya kembali kapan saja.',
+      });
+    }
+  };
+
+  const handleRestoreRejectedEdit = (messageId: string, editId: string): void => {
+    let restoredPath = '';
+    const nextMessages = messagesRef.current.map((m) =>
+      m.id === messageId
+        ? {
+            ...m,
+            proposedEdits: m.proposedEdits?.map((e) => {
+              if (e.id !== editId || e.applied) return e;
+              restoredPath = e.path;
+              return { ...e, rejected: false };
+            }),
+          }
+        : m
+    );
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
+    if (restoredPath) {
+      pushToast({
+        type: 'success',
+        title: `Perubahan ${restoredPath} dibuka kembali`,
+        detail: 'Kini kembali ke antrean menunggu di panel Asisten Koding.',
       });
     }
   };
@@ -1024,7 +1204,7 @@ export function useChatStream({
     edit: ProposedFileEdit,
     liveFailedBlocks?: FailedPatchBlockInfo[]
   ): void => {
-    if (isStreaming) return;
+    if (isStreamingRef.current) return;
     const prompt = buildFixFailedPatchPrompt(edit, liveFailedBlocks);
     const hasFile = files.some((f) => !f.deleted && f.path === edit.path);
     const nextAttached = hasFile
@@ -1032,6 +1212,45 @@ export function useChatStream({
       : attachedPaths;
     setPreviewEdit(null);
     void handleSendMessage(prompt, undefined, nextAttached);
+  };
+
+  const handleRequestAiFixMultiplePatches = (edits: ProposedFileEdit[]): void => {
+    if (isStreamingRef.current || edits.length === 0) return;
+    if (edits.length === 1) {
+      handleRequestAiFixPatch(edits[0]);
+      return;
+    }
+    const prompt = buildFixFailedPatchesBatchPrompt(edits);
+    const validTargetFiles = edits
+      .map((e) => e.path)
+      .filter((p, idx, arr) => arr.indexOf(p) === idx && files.some((f) => !f.deleted && f.path === p));
+    const nextAttached =
+      validTargetFiles.length > 0
+        ? Array.from(new Set([...attachedPaths, ...validTargetFiles]))
+        : attachedPaths;
+    setPreviewEdit(null);
+    void handleSendMessage(prompt, undefined, nextAttached);
+  };
+
+  const handleApprovePendingAction = (prompt: string, targetFiles: string[]): void => {
+    if (isStreamingRef.current) return;
+    const validTargetFiles = targetFiles.filter((p) =>
+      files.some((f) => !f.deleted && f.path === p)
+    );
+    const nextAttached =
+      validTargetFiles.length > 0
+        ? Array.from(new Set([...attachedPaths, ...validTargetFiles]))
+        : attachedPaths;
+
+    let finalPrompt = prompt.trim();
+    if (validTargetFiles.length > 0 && !config.autoIncludeWorkspaceContext) {
+      const embeddedContext = buildWorkspaceContextText(files, validTargetFiles);
+      if (embeddedContext) {
+        finalPrompt = `${finalPrompt}\n\n${embeddedContext}`;
+      }
+    }
+
+    void handleSendMessage(finalPrompt, undefined, nextAttached);
   };
 
   const clearMessages = useCallback((): void => {
@@ -1046,6 +1265,8 @@ export function useChatStream({
     messages,
     chatInput,
     setChatInput,
+    chatImages,
+    setChatImages,
     isStreaming,
     handleSendMessage,
     handleContinueMessage,
@@ -1054,8 +1275,13 @@ export function useChatStream({
     handleRetryMessage,
     handleApplyProposedEdit,
     handleApplyAllEdits,
+    handleApplyBatchTrackedEdits,
+    handleRejectProposedEdit,
+    handleRestoreRejectedEdit,
     handlePreviewProposedEdit,
     handleRequestAiFixPatch,
+    handleRequestAiFixMultiplePatches,
+    handleApprovePendingAction,
     syncProposedEditResult,
     clearMessages,
     replaceMessages,

@@ -4,20 +4,24 @@ import {
   ArrowUp,
   Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Code2,
   Eraser,
-  FileDiff,
+  FolderOpen,
   FolderTree,
   GitBranch,
   Globe,
+  GripHorizontal,
+  Image as ImageIcon,
   KeyRound,
-  Loader2,
+  ListChecks,
   Paperclip,
   Play,
   Rocket,
   RotateCcw,
+  Search,
   Smartphone,
   Sparkles,
   Square,
@@ -32,10 +36,12 @@ import { PROMPT_PRESETS, PROMPT_PRESET_CATEGORIES } from '../data/promptPresets'
 import {
   isBuildCategory,
   FEATURE_SUGGESTIONS,
+  type BuildCategoryId,
   type BuildContext,
 } from '../data/buildCategories';
 import type { PromptPreset } from '../data/promptPresets';
 import type {
+  ChatImageAttachment,
   ChatMessage,
   ContextUsageInfo,
   OpenRouterConfig,
@@ -46,13 +52,19 @@ import type {
 } from '../types';
 import { CURATED_OPENROUTER_MODELS } from '../data/starterWorkspace';
 import { formatTokenCount } from '../lib/api';
+import { MAX_CHAT_IMAGES, processImageFile } from '../lib/imageAttachment';
 import { SafeMarkdown } from '../lib/markdown';
+import { hasLikelyUnparsedFixBlock } from '../lib/fileParser';
+import { collectUnresolvedFailedEdits } from '../lib/changesTracker';
+import { detectPendingAiAction } from '../lib/pendingActionDetector';
 import { enhanceUserPrompt } from '../lib/promptEnhancer';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
   inputValue: string;
   onInputChange: (val: string) => void;
+  attachedImages: ChatImageAttachment[];
+  onAttachedImagesChange: (imgs: ChatImageAttachment[]) => void;
   onSendMessage: (overrideText?: string) => void;
   onRetryMessage: (messageId: string) => void;
   onContinueMessage: (messageId: string) => void;
@@ -71,12 +83,16 @@ interface ChatPanelProps {
   onClearAttachedFiles: () => void;
   onActivateLightweightSandbox: () => void;
   onSelectModel: (modelId: string) => void;
+  sidebarOpen: boolean;
   onOpenFilesDrawer: () => void;
   onOpenSettingsTab: (tab: SettingsTab) => void;
   onPreviewProposedEdit: (edit: ProposedFileEdit) => void;
   onApplyProposedEdit: (messageId: string, edit: ProposedFileEdit) => void;
   onApplyAllEdits: (messageId: string, edits: ProposedFileEdit[]) => void;
   onRequestAiFixPatch: (edit: ProposedFileEdit) => void;
+  onRequestAiFixMultiplePatches: (edits: ProposedFileEdit[]) => void;
+  onOpenChangesPanel: () => void;
+  onApprovePendingAction: (prompt: string, targetFiles: string[]) => void;
   driveConnected: boolean;
   driveMode?: 'server-sa' | 'oauth';
   driveOwnerLabel?: string;
@@ -88,12 +104,15 @@ interface ChatPanelProps {
   onSavePrdDocument: (opts: SavePrdPayload) => void;
 }
 
-/** Preset unggulan: 3 preset non-build pertama (kategori Build lewat menu Build). */
+const DEFAULT_COMPOSER_HEIGHT = 48;
+const MIN_COMPOSER_HEIGHT = 44;
+const MAX_COMPOSER_HEIGHT = 480;
 
 export function ChatPanel(props: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const reasoningPreRef = useRef<HTMLPreElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const filePopoverRef = useRef<HTMLDivElement | null>(null);
   const [presetPanelOpen, setPresetPanelOpen] = useState(false);
   const [buildModalOpen, setBuildModalOpen] = useState(false);
   // Preselect jenis build saat modal dibuka dari tombol aksi hero (Build APK/Web).
@@ -107,12 +126,21 @@ export function ChatPanel(props: ChatPanelProps) {
   const [usedSuggestionIds, setUsedSuggestionIds] = useState<string[]>([]);
   const [expandedPayloadId, setExpandedPayloadId] = useState<string | null>(null);
   const [expandedReasoningId, setExpandedReasoningId] = useState<string | null>(null);
-  const [collapsedStreamingReasoningId, setCollapsedStreamingReasoningId] = useState<string | null>(null);
   const [expandedUserFilesId, setExpandedUserFilesId] = useState<string | null>(null);
   const [showAllAttachments, setShowAllAttachments] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [isEnhancing, setIsEnhancing] = useState(false);
   const enhanceAbortRef = useRef<AbortController | null>(null);
+
+  // Composer enhancements: image upload/paste/drop, upward drag resize, File popover, lightbox
+  const [composerHeight, setComposerHeight] = useState<number>(DEFAULT_COMPOSER_HEIGHT);
+  const [isResizingComposer, setIsResizingComposer] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<ChatImageAttachment | null>(null);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [fileSearchQuery, setFileSearchQuery] = useState('');
+  const [dismissedFailedEditIds, setDismissedFailedEditIds] = useState<Set<string>>(() => new Set());
 
   // Preset panel khusus preset non-build; kategori Build (APK/Web) lewat BuildModal.
   const nonBuildPresets = useMemo(
@@ -121,6 +149,14 @@ export function ChatPanel(props: ChatPanelProps) {
   );
 
   const featuredPresets = useMemo(() => nonBuildPresets.slice(0, 3), [nonBuildPresets]);
+
+  const activeWorkspaceFiles = useMemo(() => {
+    const q = fileSearchQuery.trim().toLowerCase();
+    return props.workspaceFiles
+      .filter((f) => !f.deleted)
+      .filter((f) => !q || f.path.toLowerCase().includes(q))
+      .slice(0, 80);
+  }, [props.workspaceFiles, fileSearchQuery]);
 
   // finalPrompt berisi hasil enhance (alur sisipkan); tanpa itu pakai preset apa adanya.
   const handleSelectPreset = (preset: PromptPreset, finalPrompt?: string): void => {
@@ -151,16 +187,79 @@ export function ChatPanel(props: ChatPanelProps) {
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  const addImageFiles = async (fileList: File[]): Promise<void> => {
+    if (fileList.length === 0) return;
+    setImageError(null);
+    const remainingSlots = MAX_CHAT_IMAGES - props.attachedImages.length;
+    if (remainingSlots <= 0) {
+      setImageError(`Maksimal ${MAX_CHAT_IMAGES} gambar per pesan.`);
+      return;
+    }
+
+    const picked = fileList.slice(0, remainingSlots);
+    const nextImages: ChatImageAttachment[] = [...props.attachedImages];
+    for (const file of picked) {
+      try {
+        const processed = await processImageFile(file);
+        nextImages.push(processed);
+      } catch (err) {
+        setImageError(err instanceof Error ? err.message : 'Gagal memproses gambar.');
+      }
+    }
+    if (nextImages.length !== props.attachedImages.length) {
+      props.onAttachedImagesChange(nextImages);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void addImageFiles(imageFiles);
+    }
+  };
+
+  const handleComposerResizeStart = (clientY: number): void => {
+    const startY = clientY;
+    const startHeight = composerHeight;
+    setIsResizingComposer(true);
+
+    const onMove = (moveY: number) => {
+      const delta = startY - moveY; // Tarik ke atas => tinggi bertambah
+      const maxAllowed = Math.min(MAX_COMPOSER_HEIGHT, Math.round(window.innerHeight * 0.62));
+      const clamped = Math.max(MIN_COMPOSER_HEIGHT, Math.min(maxAllowed, startHeight + delta));
+      setComposerHeight(clamped);
+    };
+
+    const handleMouseMove = (ev: MouseEvent) => onMove(ev.clientY);
+    const handleTouchMove = (ev: TouchEvent) => {
+      if (ev.touches[0]) onMove(ev.touches[0].clientY);
+    };
+    const cleanup = () => {
+      setIsResizingComposer(false);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('touchmove', handleTouchMove);
+      window.removeEventListener('touchend', cleanup);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('touchmove', handleTouchMove, { passive: true });
+    window.addEventListener('touchend', cleanup);
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [props.messages, props.isStreaming]);
-
-  useEffect(() => {
-    const pre = reasoningPreRef.current;
-    if (!pre || !props.isStreaming) return;
-    pre.scrollTop = pre.scrollHeight;
   }, [props.messages, props.isStreaming]);
 
   useEffect(() => {
@@ -174,6 +273,8 @@ export function ChatPanel(props: ChatPanelProps) {
       setElapsedSec(0);
       return;
     }
+    // Kembalikan ukuran kotak input ke awal begitu prompt dikirim / streaming mulai
+    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
     setElapsedSec(0);
     const id = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
@@ -181,11 +282,48 @@ export function ChatPanel(props: ChatPanelProps) {
     return () => window.clearInterval(id);
   }, [props.isStreaming]);
 
+  useEffect(() => {
+    if (!fileMenuOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (filePopoverRef.current && !filePopoverRef.current.contains(ev.target as Node)) {
+        setFileMenuOpen(false);
+      }
+    };
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setFileMenuOpen(false);
+    };
+    window.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [fileMenuOpen]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [lightboxImage]);
+
+  const canSend =
+    !props.isStreaming &&
+    (Boolean(props.inputValue.trim()) || props.attachedImages.length > 0);
+
+  const triggerSend = (overrideText?: string): void => {
+    setComposerHeight(DEFAULT_COMPOSER_HEIGHT);
+    props.onSendMessage(overrideText);
+  };
+
+  // Enter menghasilkan baris baru (newline); Ctrl+Enter / Cmd+Enter mengirim perintah
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (!props.isStreaming && props.inputValue.trim()) {
-        props.onSendMessage();
+      if (canSend) {
+        triggerSend();
       }
     }
   };
@@ -238,7 +376,19 @@ export function ChatPanel(props: ChatPanelProps) {
   const showHeavyPayloadWarning =
     props.attachedPaths.length > 1 && (exceedsModelLimit || isHeavyForFree || isHeavyGeneral);
 
-  const lastMessageId = props.messages[props.messages.length - 1]?.id;
+  const lastMsg = props.messages[props.messages.length - 1];
+  const lastMessageId = lastMsg?.id;
+  const pendingAction = useMemo(() => {
+    if (props.isStreaming || !lastMsg || lastMsg.role !== 'assistant') return null;
+    return detectPendingAiAction(lastMsg, props.workspaceFiles);
+  }, [props.isStreaming, lastMsg, props.workspaceFiles]);
+
+  // Daftar edit gagal/sebagian yang belum terselesaikan di seluruh riwayat chat.
+  // Memakai helper tunggal di changesTracker.ts agar sinkron dengan panel Asisten Koding.
+  const unresolvedFailedEdits = useMemo(
+    () => collectUnresolvedFailedEdits(props.messages, dismissedFailedEditIds),
+    [props.messages, dismissedFailedEditIds]
+  );
 
   return (
     <main className="openrouter-canvas-bg flex h-full min-w-0 flex-1 flex-col">
@@ -401,7 +551,6 @@ export function ChatPanel(props: ChatPanelProps) {
             {props.messages.map((msg, msgIdx) => {
               const isUser = msg.role === 'user';
               const edits = msg.proposedEdits || [];
-              const unappliedCount = edits.filter((e) => !e.applied).length;
               const isPayloadOpen = expandedPayloadId === msg.id;
               const isUserFilesOpen = expandedUserFilesId === msg.id;
               const isActiveStreamingMsg = props.isStreaming && msg.id === lastMessageId && !isUser;
@@ -413,11 +562,9 @@ export function ChatPanel(props: ChatPanelProps) {
                     .replace(/<(?:read_file|search_code)\b[\s\S]*$/i, '')
                     .trim()
                 : msg.content;
-              const isReasoningOpen =
-                expandedReasoningId === msg.id ||
-                (isActiveStreamingMsg &&
-                  Boolean(msg.reasoningContent) &&
-                  collapsedStreamingReasoningId !== msg.id);
+              // Saat streaming aktif, panel teks penalaran tidak dibuka otomatis agar
+              // teks cepat tidak menggetarkan kartu status Reasoning.
+              const isReasoningOpen = expandedReasoningId === msg.id;
               const prevMsg = msgIdx > 0 ? props.messages[msgIdx - 1] : null;
               const canRetry = Boolean(
                 (msg.error || msg.truncated) &&
@@ -437,7 +584,28 @@ export function ChatPanel(props: ChatPanelProps) {
                 >
                   {isUser ? (
                     <div className="max-w-[85%] rounded-2xl border border-slate-200 bg-slate-100 px-4 py-3 text-[14.5px] leading-relaxed text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
-                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      {msg.attachedImages && msg.attachedImages.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-2">
+                          {msg.attachedImages.map((img) => (
+                            <button
+                              key={img.id}
+                              type="button"
+                              onClick={() => setLightboxImage(img)}
+                              title="Klik untuk memperbesar gambar"
+                              className="group relative overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950"
+                            >
+                              <img
+                                src={img.dataUrl}
+                                alt={img.name}
+                                className="h-24 w-auto max-w-[200px] object-cover transition-transform group-hover:scale-105"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {msg.content && (
+                        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      )}
                       {msg.attachedFiles && msg.attachedFiles.length > 0 && (
                         <div className="mt-2 border-t border-slate-200 pt-2 font-mono text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                           {msg.attachedFiles.length > 5 && !isUserFilesOpen ? (
@@ -490,23 +658,16 @@ export function ChatPanel(props: ChatPanelProps) {
                           {msg.reasoningContent && (
                             <button
                               type="button"
-                              onClick={() => {
-                                if (isActiveStreamingMsg) {
-                                  if (isReasoningOpen) {
-                                    setCollapsedStreamingReasoningId(msg.id);
-                                    if (expandedReasoningId === msg.id) setExpandedReasoningId(null);
-                                  } else {
-                                    setCollapsedStreamingReasoningId(null);
-                                    setExpandedReasoningId(msg.id);
-                                  }
-                                } else {
-                                  setExpandedReasoningId(isReasoningOpen ? null : msg.id);
-                                }
-                              }}
+                              onClick={() =>
+                                setExpandedReasoningId(isReasoningOpen ? null : msg.id)
+                              }
                               className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300 whitespace-nowrap"
                             >
                               {isActiveStreamingMsg ? (
-                                <Loader2 className="h-3 w-3 animate-spin text-indigo-600 dark:text-indigo-400" />
+                                <span className="relative inline-flex h-3.5 w-3.5 items-center justify-center">
+                                  <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-indigo-200 border-t-indigo-600 dark:border-indigo-800 dark:border-t-indigo-400" />
+                                  <Brain className="h-2 w-2 text-indigo-600 dark:text-indigo-400" />
+                                </span>
                               ) : (
                                 <Brain className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
                               )}
@@ -564,7 +725,10 @@ export function ChatPanel(props: ChatPanelProps) {
                         <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
                           <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-800 dark:text-slate-300">
                             {isActiveStreamingMsg ? (
-                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+                              <span className="relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                                <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-indigo-200 border-t-indigo-600 dark:border-indigo-800 dark:border-t-indigo-400" />
+                                <Brain className="h-2 w-2 text-indigo-600 dark:text-indigo-400" />
+                              </span>
                             ) : (
                               <Brain className="h-3 w-3 shrink-0 text-indigo-600 dark:text-indigo-400" />
                             )}
@@ -574,10 +738,7 @@ export function ChatPanel(props: ChatPanelProps) {
                                 : 'Riwayat penalaran AI'}
                             </span>
                           </div>
-                          <pre
-                            ref={isActiveStreamingMsg ? reasoningPreRef : undefined}
-                            className="max-h-56 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300"
-                          >
+                          <pre className="max-h-56 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300">
                             {msg.reasoningContent}
                           </pre>
                         </div>
@@ -602,17 +763,15 @@ export function ChatPanel(props: ChatPanelProps) {
                         </div>
                       ) : displayMsgContent ? (
                         <div className="space-y-3">
-                          <SafeMarkdown content={isActiveStreamingMsg ? displayMsgContent : msg.content} />
                           {isActiveStreamingMsg && (
                             <ReasoningActivityCard
                               elapsedSec={elapsedSec}
-                              timeoutSec={props.config.serverTimeoutSec || 300}
                               hasContent={true}
+                              outputContent={displayMsgContent}
                               reasoningContent={msg.reasoningContent}
-                              sandboxReadFiles={msg.sandboxReadFiles}
-                              totalContextTokens={cu.totalTokens}
                             />
                           )}
+                          <SafeMarkdown content={isActiveStreamingMsg ? displayMsgContent : msg.content} />
                           {isPartialInterrupted && (
                             <div
                               className={`space-y-2.5 rounded-xl border px-4 py-3 text-[12.5px] leading-relaxed ${
@@ -664,11 +823,9 @@ export function ChatPanel(props: ChatPanelProps) {
                       ) : isActiveStreamingMsg ? (
                         <ReasoningActivityCard
                           elapsedSec={elapsedSec}
-                          timeoutSec={props.config.serverTimeoutSec || 300}
                           hasContent={false}
+                          outputContent=""
                           reasoningContent={msg.reasoningContent}
-                          sandboxReadFiles={msg.sandboxReadFiles}
-                          totalContextTokens={cu.totalTokens}
                         />
                       ) : (
                         <p className="text-[13.5px] italic text-slate-400">
@@ -676,130 +833,142 @@ export function ChatPanel(props: ChatPanelProps) {
                         </p>
                       )}
 
-                      {/* Usulan perubahan file */}
-                      {edits.length > 0 && (
-                        <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900">
-                          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                            <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
-                              Perubahan file diusulkan ({edits.length})
+                      {/* Tombol bantu jika AI sudah menulis blok kode perbaikan namun belum masuk ke panel perubahan */}
+                      {edits.length === 0 &&
+                        !isActiveStreamingMsg &&
+                        msg.id === lastMessageId &&
+                        !msg.error &&
+                        !msg.truncated &&
+                        !pendingAction &&
+                        hasLikelyUnparsedFixBlock(msg.content) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-[12px] text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200">
+                            <span>
+                              Blok kode di atas belum masuk ke panel perubahan. Minta AI memformatnya agar muncul tombol Terapkan?
                             </span>
-                            {unappliedCount > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => props.onApplyAllEdits(msg.id, edits)}
-                                className="rounded-lg bg-indigo-600 px-3 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
-                              >
-                                Terapkan Semua ({unappliedCount})
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              disabled={props.isStreaming}
+                              onClick={() =>
+                                triggerSend(
+                                  'Ubah blok perbaikan yang baru saja Anda tulis di atas ke format tag `<patch path="...">` (dengan `<search>` dan `<replace>`) atau `<file path="...">` yang lengkap agar muncul di panel perubahan dengan tombol Terapkan. Jangan ubah isi perbaikannya.'
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500 whitespace-nowrap"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              <span>Format ke Panel Perubahan</span>
+                            </button>
                           </div>
-                          <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950">
-                            {edits.map((edit) => (
-                              <div
-                                key={edit.id}
-                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
-                              >
-                                <div className="flex min-w-0 items-center gap-2">
-                                  <span
-                                    className={`font-mono text-[10.5px] font-semibold ${
-                                      edit.action === 'delete'
-                                        ? 'text-rose-600 dark:text-rose-400'
-                                        : edit.action === 'patch'
-                                        ? 'text-indigo-600 dark:text-indigo-400'
-                                        : 'text-emerald-600 dark:text-emerald-400'
-                                    }`}
-                                  >
-                                    {edit.action === 'delete'
-                                      ? 'HAPUS'
-                                      : edit.action === 'patch'
-                                      ? `PATCH · ${edit.patches?.length || 1}`
-                                      : 'SIMPAN'}
+                        )}
+
+                      {/* Ringkasan ringkas perubahan file — daftar lengkap & review AI terpusat di panel Asisten Koding */}
+                      {edits.length > 0 && (() => {
+                        const appliedCleanCount = edits.filter((e) => e.applied && !e.partialApplied).length;
+                        const failedCount = edits.filter(
+                          (e) => (e.applied && e.partialApplied) || (!e.applied && !e.rejected && Boolean(e.applyError))
+                        ).length;
+                        const rejectedCount = edits.filter((e) => !e.applied && Boolean(e.rejected)).length;
+                        const pendingCount = edits.filter(
+                          (e) => !e.applied && !e.rejected && !e.applyError
+                        ).length;
+                        return (
+                          <div
+                            id={`proposed-edits-msg-${msg.id}`}
+                            className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900"
+                          >
+                            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]">
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                                <ListChecks className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                                {edits.length} file diusulkan
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium">
+                                {pendingCount > 0 && (
+                                  <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300">
+                                    {pendingCount} menunggu
                                   </span>
-                                  <span className="truncate font-mono text-slate-800 dark:text-slate-200">
-                                    {edit.path}
+                                )}
+                                {failedCount > 0 && (
+                                  <span className="rounded-md bg-rose-50 px-1.5 py-0.5 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300">
+                                    {failedCount} gagal
                                   </span>
-                                </div>
-                                <div className="flex shrink-0 items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => props.onPreviewProposedEdit(edit)}
-                                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
-                                  >
-                                    <FileDiff className="h-3 w-3" /> Diff
-                                  </button>
-                                  {edit.applied ? (
-                                    edit.partialApplied ? (
-                                      <>
-                                        <span
-                                          title={
-                                            edit.applyError ||
-                                            'Sebagian blok patch tidak cocok dan perlu diperiksa di Diff.'
-                                          }
-                                          className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-1 text-[11.5px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 whitespace-nowrap"
-                                        >
-                                          <AlertTriangle className="h-3 w-3" />
-                                          Sebagian ({edit.appliedPatchCount ?? 0}/
-                                          {(edit.appliedPatchCount ?? 0) + (edit.failedPatchCount ?? 0)})
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={props.isStreaming}
-                                          onClick={() => props.onRequestAiFixPatch(edit)}
-                                          title="Kirim detail blok yang gagal ke AI agar diperbaiki ulang"
-                                          className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/60 whitespace-nowrap"
-                                        >
-                                          <Sparkles className="h-3 w-3" />
-                                          Minta AI Perbaiki
-                                        </button>
-                                      </>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
-                                        <Check className="h-3 w-3" /> Diterapkan
-                                      </span>
-                                    )
-                                  ) : (
-                                    <>
-                                      {edit.applyError && (
-                                        <>
-                                          <span
-                                            title={edit.applyError}
-                                            className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 whitespace-nowrap"
-                                          >
-                                            <AlertTriangle className="h-3 w-3" />
-                                            Gagal
-                                          </span>
-                                          <button
-                                            type="button"
-                                            disabled={props.isStreaming}
-                                            onClick={() => props.onRequestAiFixPatch(edit)}
-                                            title="Kirim detail blok yang gagal ke AI agar diperbaiki ulang"
-                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60 whitespace-nowrap"
-                                          >
-                                            <Sparkles className="h-3 w-3" />
-                                            Minta AI Perbaiki
-                                          </button>
-                                        </>
-                                      )}
-                                      <button
-                                        type="button"
-                                        onClick={() => props.onApplyProposedEdit(msg.id, edit)}
-                                        className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
-                                      >
-                                        {edit.applyError ? 'Coba Lagi' : 'Terapkan'}
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
+                                )}
+                                {rejectedCount > 0 && (
+                                  <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                    {rejectedCount} ditolak
+                                  </span>
+                                )}
+                                {appliedCleanCount > 0 && (
+                                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300">
+                                    {appliedCleanCount} arsip
+                                  </span>
+                                )}
                               </div>
-                            ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={props.onOpenChangesPanel}
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              Buka Panel Asisten
+                            </button>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
               );
             })}
+
+            {/* Konfirmasi cepat ala Antigravity saat AI berhenti menunggu baca/lacak file atau persetujuan rencana */}
+            {pendingAction && (
+              <div className="rounded-2xl border border-indigo-200 bg-indigo-50/80 p-3.5 shadow-xs dark:border-indigo-900 dark:bg-indigo-950/60">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex items-center gap-2 text-[12.5px] font-semibold text-indigo-900 dark:text-indigo-100">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                      <span>{pendingAction.headline}</span>
+                    </div>
+                    {pendingAction.targetFiles.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {pendingAction.targetFiles.map((filePath) => (
+                          <span
+                            key={filePath}
+                            className="inline-flex items-center rounded-lg border border-indigo-200 bg-white px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-300"
+                          >
+                            {filePath}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={props.onOpenChangesPanel}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-[12px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950 whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Tinjau di Asisten</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        props.onApprovePendingAction(
+                          pendingAction.suggestedPrompt,
+                          pendingAction.targetFiles
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-[12px] font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 dark:hover:bg-indigo-500 whitespace-nowrap"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      <span>Next — {pendingAction.buttonLabel}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -807,6 +976,57 @@ export function ChatPanel(props: ChatPanelProps) {
       {/* Composer mengambang segar ala OpenRouter / Gemini */}
       <div className="bg-transparent px-4 pt-2 pb-4 sm:px-6">
         <div className="mx-auto max-w-3xl space-y-2">
+          {/* Banner ringkas di atas kotak input jika ada file gagal/sebagian gagal */}
+          {unresolvedFailedEdits.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/95 px-3 py-2 shadow-xs dark:border-rose-900 dark:bg-rose-950/85">
+              <div className="flex min-w-0 items-center gap-2 text-[12px] font-semibold text-rose-800 dark:text-rose-100">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span className="truncate">
+                  {unresolvedFailedEdits.length} file gagal diterapkan
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={props.onOpenChangesPanel}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-rose-800 transition-colors hover:bg-rose-100 dark:border-rose-800 dark:bg-slate-950 dark:text-rose-200 dark:hover:bg-rose-900/60 whitespace-nowrap"
+                >
+                  <ListChecks className="h-3 w-3" />
+                  Buka Panel
+                </button>
+                {unresolvedFailedEdits.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={props.isStreaming}
+                    onClick={() =>
+                      props.onRequestAiFixMultiplePatches(
+                        unresolvedFailedEdits.map((item) => item.edit)
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-rose-700 disabled:opacity-50 dark:hover:bg-rose-500 whitespace-nowrap"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    Perbaiki Semua ({unresolvedFailedEdits.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title="Tutup peringatan"
+                  onClick={() =>
+                    setDismissedFailedEditIds((prev) => {
+                      const next = new Set(prev);
+                      for (const item of unresolvedFailedEdits) next.add(item.edit.id);
+                      return next;
+                    })
+                  }
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-rose-500 transition-colors hover:bg-rose-100 hover:text-rose-700 dark:hover:bg-rose-900 dark:hover:text-rose-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Peringatan payload berat */}
           {showHeavyPayloadWarning && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-[12px] text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
@@ -831,7 +1051,116 @@ export function ChatPanel(props: ChatPanelProps) {
             </div>
           )}
 
-          <div className="relative rounded-2xl border border-slate-200 bg-white px-4 pt-3 pb-2.5 shadow-sm transition-colors focus-within:border-indigo-500 dark:border-slate-800 dark:bg-slate-900 dark:focus-within:border-indigo-500">
+          <div
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes('Files')) {
+                e.preventDefault();
+                setIsDraggingImage(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setIsDraggingImage(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDraggingImage(false);
+              const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
+                f.type.startsWith('image/')
+              );
+              if (files.length > 0) void addImageFiles(files);
+            }}
+            className={`relative rounded-2xl border bg-white px-3.5 pt-1.5 pb-2 shadow-sm transition-colors dark:bg-slate-900 ${
+              isDraggingImage
+                ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+                : 'border-slate-200 focus-within:border-indigo-500 dark:border-slate-800 dark:focus-within:border-indigo-500'
+            }`}
+          >
+            {/* Input tersembunyi untuk unggah gambar/screenshot */}
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                if (picked.length > 0) void addImageFiles(picked);
+                e.target.value = '';
+              }}
+            />
+
+            {/* Pegangan tarik ke atas untuk memperbesar kotak tulis perintah */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Tarik ke atas untuk memperbesar kotak perintah"
+              title="Tarik ke atas untuk memperluas kotak input"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleComposerResizeStart(e.clientY);
+              }}
+              onTouchStart={(e) => {
+                if (e.touches[0]) handleComposerResizeStart(e.touches[0].clientY);
+              }}
+              className={`-mx-2 mb-1 flex h-2.5 cursor-ns-resize select-none items-center justify-center rounded-md transition-colors ${
+                isResizingComposer
+                  ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400'
+                  : 'text-slate-300 hover:bg-slate-100 hover:text-slate-500 dark:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-400'
+              }`}
+            >
+              <GripHorizontal className="h-3 w-3" />
+            </div>
+
+            {imageError && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11.5px] text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">
+                <span>{imageError}</span>
+                <button
+                  type="button"
+                  onClick={() => setImageError(null)}
+                  className="text-rose-500 hover:text-rose-700 dark:hover:text-rose-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Thumbnail tangkapan layar / gambar yang siap dikirim */}
+            {props.attachedImages.length > 0 && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                {props.attachedImages.map((img) => (
+                  <div
+                    key={img.id}
+                    className="group relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(img)}
+                      title={`${img.name} — klik untuk memperbesar`}
+                      className="block"
+                    >
+                      <img
+                        src={img.dataUrl}
+                        alt={img.name}
+                        className="h-14 w-14 object-cover transition-transform group-hover:scale-105"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        props.onAttachedImagesChange(
+                          props.attachedImages.filter((item) => item.id !== img.id)
+                        )
+                      }
+                      aria-label={`Hapus gambar ${img.name}`}
+                      className="absolute top-1 right-1 inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-900/75 text-white transition-colors hover:bg-rose-600"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* File konteks yang dilampirkan — ringkas otomatis jika > 4 file */}
             {props.attachedPaths.length > 0 && (
               <div className="mb-2">
@@ -898,12 +1227,13 @@ export function ChatPanel(props: ChatPanelProps) {
 
             <textarea
               ref={textareaRef}
-              rows={2}
               value={props.inputValue}
               onChange={(e) => props.onInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Tanya sesuatu atau minta AI mengubah file kode..."
-              className="max-h-44 min-h-[44px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+              onPaste={handlePaste}
+              style={{ height: `${composerHeight}px` }}
+              placeholder="Ceritakan ide Anda atau arahkan AI membangun sesuatu..."
+              className="min-h-[44px] w-full resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
             />
 
             {/* Chip saran fitur — aktif saat mode "Tulis Ide di Chat" dari menu Build */}
@@ -935,15 +1265,115 @@ export function ChatPanel(props: ChatPanelProps) {
 
             <div className="mt-1.5 flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1 text-[12px] text-slate-500 dark:text-slate-400">
+                <div ref={filePopoverRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFileMenuOpen((v) => !v);
+                      setFileSearchQuery('');
+                    }}
+                    title="Lampirkan file proyek, gambar, atau buka Explorer"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-colors whitespace-nowrap ${
+                      fileMenuOpen
+                        ? 'bg-indigo-600 text-white hover:bg-indigo-700 dark:hover:bg-indigo-500'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200'
+                    }`}
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    <span>File</span>
+                    {props.attachedPaths.length > 0 && (
+                      <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900 dark:text-indigo-200">
+                        {props.attachedPaths.length}
+                      </span>
+                    )}
+                  </button>
+
+                  {fileMenuOpen && (
+                    <div className="absolute bottom-full left-0 z-50 mb-2 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                      <div className="border-b border-slate-200 p-2.5 dark:border-slate-800">
+                        <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950">
+                          <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <input
+                            type="text"
+                            value={fileSearchQuery}
+                            onChange={(e) => setFileSearchQuery(e.target.value)}
+                            placeholder="Cari file workspace..."
+                            autoFocus
+                            className="w-full bg-transparent text-[12px] text-slate-800 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="max-h-52 space-y-0.5 overflow-y-auto p-1.5">
+                        {activeWorkspaceFiles.length === 0 ? (
+                          <p className="px-2.5 py-4 text-center text-[12px] text-slate-400">
+                            Tidak ada file proyek yang cocok.
+                          </p>
+                        ) : (
+                          activeWorkspaceFiles.map((wf) => {
+                            const checked = props.attachedPaths.includes(wf.path);
+                            return (
+                              <button
+                                key={wf.path}
+                                type="button"
+                                onClick={() => props.onToggleAttach(wf.path)}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
+                                  checked
+                                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
+                                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <span className="truncate">{wf.path}</span>
+                                {checked && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFileMenuOpen(false);
+                            imageInputRef.current?.click();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500"
+                        >
+                          <ImageIcon className="h-3.5 w-3.5" />
+                          <span>Pilih Gambar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFileMenuOpen(false);
+                            props.onOpenFilesDrawer();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          <span>{props.sidebarOpen ? 'Tutup Explorer' : 'Buka Explorer'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="button"
-                  onClick={props.onOpenFilesDrawer}
-                  title="Pilih atau lampirkan file dari workspace"
+                  onClick={() => imageInputRef.current?.click()}
+                  title="Lampirkan gambar atau tempel screenshot lewat Ctrl+V"
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 whitespace-nowrap"
                 >
-                  <Paperclip className="h-3.5 w-3.5" />
-                  <span>File</span>
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  <span>Gambar</span>
+                  {props.attachedImages.length > 0 && (
+                    <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900 dark:text-indigo-200">
+                      {props.attachedImages.length}
+                    </span>
+                  )}
                 </button>
+
                 <button
                   type="button"
                   onClick={() => setPresetPanelOpen((v) => !v)}
@@ -1000,8 +1430,12 @@ export function ChatPanel(props: ChatPanelProps) {
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => props.onInputChange('')}
-                  disabled={!props.inputValue.trim() || props.isStreaming}
+                  onClick={() => {
+                    props.onInputChange('');
+                    props.onAttachedImagesChange([]);
+                    setImageError(null);
+                  }}
+                  disabled={(!props.inputValue.trim() && props.attachedImages.length === 0) || props.isStreaming}
                   title="Bersihkan isi kotak input"
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-rose-600 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-rose-950 dark:hover:text-rose-300 whitespace-nowrap"
                 >
@@ -1038,10 +1472,10 @@ export function ChatPanel(props: ChatPanelProps) {
                 ) : (
                   <button
                     type="button"
-                    onClick={() => props.onSendMessage()}
-                    disabled={!props.inputValue.trim()}
-                    title="Kirim pesan (Enter)"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white transition-colors hover:bg-indigo-700 disabled:opacity-40 dark:hover:bg-indigo-500"
+                    onClick={() => triggerSend()}
+                    disabled={!canSend}
+                    title="Kirim pesan (Ctrl+Enter)"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white transition-colors hover:bg-indigo-700 disabled:opacity-40 dark:hover:bg-indigo-500"
                   >
                     <ArrowUp className="h-4 w-4" />
                   </button>
@@ -1086,6 +1520,39 @@ export function ChatPanel(props: ChatPanelProps) {
         }}
         onSavePrd={props.onSavePrdDocument}
       />
+
+      {/* Lightbox pratinjau penuh untuk gambar tangkapan layar */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pratinjau gambar"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div
+            className="relative max-h-[90vh] max-w-[90vw] overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 p-2 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Tutup pratinjau"
+              className="absolute top-3 right-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-full bg-slate-950/80 text-white transition-colors hover:bg-rose-600"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <img
+              src={lightboxImage.dataUrl}
+              alt={lightboxImage.name}
+              className="max-h-[82vh] max-w-[85vw] rounded-xl object-contain"
+            />
+            <p className="mt-2 truncate px-2 text-center text-[12px] text-slate-300">
+              {lightboxImage.name} ({lightboxImage.width}x{lightboxImage.height})
+            </p>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

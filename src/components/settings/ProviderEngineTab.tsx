@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
 import {
+  Bot,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
@@ -13,6 +15,7 @@ import {
   ShieldCheck,
   Table2,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   AIProviderConfig,
@@ -25,6 +28,10 @@ import {
   PAYLOAD_PRESETS,
   SERVER_TIMEOUT_PRESETS,
 } from '../../data/starterWorkspace';
+import type { AssistantAiPanelBinding } from '../ChangesAssistantPanel';
+import { AssistantProviderEngineSection } from './AssistantProviderEngineSection';
+
+export type EngineSubTab = 'coding' | 'assistant';
 
 interface ProviderEngineTabProps {
   providers: AIProviderConfig[];
@@ -37,6 +44,12 @@ interface ProviderEngineTabProps {
   onDeleteProvider: (providerId: string) => void;
   onTestProviderRow: (providerId: string) => void;
   hasUnsavedSheetChanges?: boolean;
+  globalSheetsStatus?: { configured: boolean; encryptionReady?: boolean };
+  activeSheetMeta?: { title: string; tabName: string; rowCount: number } | null;
+  isSheetsBusy?: boolean;
+  sheetsBusyAction?: 'load' | 'save' | null;
+  onLoadSheet?: () => void;
+  onRequestSaveSheet?: () => void;
   onOpenSheetsTab: () => void;
   config: OpenRouterConfig;
   onUpdateConfig: (patch: Partial<OpenRouterConfig>) => void;
@@ -46,6 +59,11 @@ interface ProviderEngineTabProps {
   models: OpenRouterModel[];
   livePayloadPreview: Record<string, unknown> | null;
   livePayloadError?: string;
+  activeSubTab: EngineSubTab;
+  onChangeSubTab: (tab: EngineSubTab) => void;
+  assistantAi: AssistantAiPanelBinding;
+  onOpenChangesPanel?: () => void;
+  onSaveAssistantCustomToSheet?: (name: string) => void;
 }
 
 function validateJsonObjectText(text: string): string | null {
@@ -72,6 +90,12 @@ export function ProviderEngineTab({
   onDeleteProvider,
   onTestProviderRow,
   hasUnsavedSheetChanges,
+  globalSheetsStatus,
+  activeSheetMeta,
+  isSheetsBusy,
+  sheetsBusyAction,
+  onLoadSheet,
+  onRequestSaveSheet,
   onOpenSheetsTab,
   config,
   onUpdateConfig,
@@ -81,6 +105,11 @@ export function ProviderEngineTab({
   models,
   livePayloadPreview,
   livePayloadError,
+  activeSubTab,
+  onChangeSubTab,
+  assistantAi,
+  onOpenChangesPanel,
+  onSaveAssistantCustomToSheet,
 }: ProviderEngineTabProps) {
   const [showApiKey, setShowApiKey] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
@@ -120,8 +149,63 @@ export function ProviderEngineTab({
       .catch(() => {});
   };
 
+  const shortAssistantModel = assistantAi.effectiveModel
+    ? assistantAi.effectiveModel.split('/').pop() || assistantAi.effectiveModel
+    : 'Default';
+
   return (
     <div className="space-y-5">
+      {/* Sub-tab di dalam Provider Engine: Tab 1 Engine Koding, Tab 2 Asisten Koding */}
+      <div
+        role="tablist"
+        aria-label="Tab Provider Engine"
+        className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1.5 dark:border-slate-800 dark:bg-slate-900"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'coding'}
+          onClick={() => onChangeSubTab('coding')}
+          className={`inline-flex flex-1 min-w-[190px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-[12.5px] font-semibold transition-colors whitespace-nowrap ${
+            activeSubTab === 'coding'
+              ? 'bg-white text-indigo-700 shadow-xs dark:bg-indigo-600 dark:text-white'
+              : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+          }`}
+        >
+          <Server className="h-4 w-4 shrink-0" />
+          <span>Provider Engine Koding</span>
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-slate-600 dark:bg-slate-950/50 dark:text-slate-200">
+            {providers.length} API
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'assistant'}
+          onClick={() => onChangeSubTab('assistant')}
+          className={`inline-flex flex-1 min-w-[190px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-[12.5px] font-semibold transition-colors whitespace-nowrap ${
+            activeSubTab === 'assistant'
+              ? 'bg-white text-indigo-700 shadow-xs dark:bg-indigo-600 dark:text-white'
+              : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+          }`}
+        >
+          <Bot className="h-4 w-4 shrink-0" />
+          <span>Provider Asisten Koding</span>
+          <span className="max-w-[130px] truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-600 dark:bg-slate-950/50 dark:text-slate-200">
+            {shortAssistantModel}
+          </span>
+        </button>
+      </div>
+
+      {activeSubTab === 'assistant' ? (
+        <AssistantProviderEngineSection
+          assistantAi={assistantAi}
+          onOpenChangesPanel={onOpenChangesPanel}
+          sheetsConfigured={Boolean(globalSheetsStatus?.configured)}
+          onSaveCustomToSheet={onSaveAssistantCustomToSheet}
+        />
+      ) : (
+        <div className="space-y-5">
       {/* Tabel Manajemen Provider — Khusus Admin */}
       <div className="space-y-3 border-b border-slate-200 pb-5 dark:border-slate-800">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -144,6 +228,74 @@ export function ProviderEngineTab({
             >
               <Plus className="h-3.5 w-3.5" />
               Tambah Provider
+            </button>
+          </div>
+        </div>
+
+        {/* Status & Kontrol Sinkronisasi Google Sheet */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px] ${
+            !globalSheetsStatus?.configured
+              ? 'border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200'
+              : hasUnsavedSheetChanges
+              ? 'border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200'
+              : 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Table2 className="h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              {!globalSheetsStatus?.configured ? (
+                <span>
+                  <strong>Google Sheet belum dikonfigurasi.</strong> Hubungkan di tab Google Sheets agar provider &amp; API Key tersimpan otomatis.
+                </span>
+              ) : hasUnsavedSheetChanges ? (
+                <span>
+                  <strong>Perubahan belum tersimpan ke Google Sheet.</strong> Klik Simpan ke Sheet untuk menyinkronkan dengan enkripsi AES-256-GCM.
+                </span>
+              ) : (
+                <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <strong>Tersinkron ke Google Sheet</strong>
+                  {activeSheetMeta && (
+                    <span className="truncate font-mono text-[11px] opacity-80">
+                      · {activeSheetMeta.title} / {activeSheetMeta.tabName} ({activeSheetMeta.rowCount} baris)
+                    </span>
+                  )}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {globalSheetsStatus?.configured && onLoadSheet && (
+              <button
+                type="button"
+                disabled={Boolean(isSheetsBusy)}
+                onClick={onLoadSheet}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500"
+              >
+                <Download className={`h-3 w-3 ${isSheetsBusy && sheetsBusyAction === 'load' ? 'animate-pulse' : ''}`} />
+                {isSheetsBusy && sheetsBusyAction === 'load' ? 'Memuat...' : 'Muat'}
+              </button>
+            )}
+            {globalSheetsStatus?.configured && onRequestSaveSheet && (
+              <button
+                type="button"
+                disabled={Boolean(isSheetsBusy)}
+                onClick={onRequestSaveSheet}
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 dark:hover:bg-indigo-500"
+              >
+                <Upload className={`h-3 w-3 ${isSheetsBusy && sheetsBusyAction === 'save' ? 'animate-pulse' : ''}`} />
+                {isSheetsBusy && sheetsBusyAction === 'save' ? 'Menyimpan...' : 'Simpan ke Sheet'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenSheetsTab}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 transition-colors hover:border-indigo-400 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500"
+            >
+              <Table2 className="h-3 w-3" />
+              Atur Sheet
             </button>
           </div>
         </div>
@@ -319,22 +471,6 @@ export function ProviderEngineTab({
             </tbody>
           </table>
         </div>
-
-        {hasUnsavedSheetChanges && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
-            <span>
-              Ada perubahan provider / API Key yang <strong>belum tersimpan ke Google Sheet</strong>.
-            </span>
-            <button
-              type="button"
-              onClick={onOpenSheetsTab}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-indigo-950"
-            >
-              <Table2 className="h-3.5 w-3.5" />
-              Simpan di Tab Google Sheets
-            </button>
-          </div>
-        )}
       </div>
 
       {/* API Key & Koneksi Provider Aktif */}
@@ -809,6 +945,8 @@ export function ProviderEngineTab({
           </pre>
         )}
       </div>
+        </div>
+      )}
     </div>
   );
 }

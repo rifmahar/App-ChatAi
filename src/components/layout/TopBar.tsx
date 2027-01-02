@@ -10,7 +10,7 @@
  *   2. Model aktif & repo tersambung (disembunyikan di bawah breakpoint md)
  *   3. Drawer Kode, tema, Pengaturan, dan Keluar
  */
-import type { ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import {
   ChevronDown,
   Code2,
@@ -20,6 +20,7 @@ import {
   PanelLeft,
   Settings,
   Sun,
+  Trash2,
 } from 'lucide-react';
 import type { ConnectedRepoState, SettingsTab } from '../../types';
 import type { AppUser } from '../../lib/api';
@@ -48,6 +49,13 @@ export interface TopBarProps {
   /** Jumlah berkas berubah di workspace, ditampilkan pada tombol Kode. */
   changeCount: number;
 
+  /** Menandakan ada riwayat pesan chat yang bisa dihapus. */
+  hasChatHistory?: boolean;
+  /** True saat respons AI sedang berjalan (menonaktifkan hapus sementara). */
+  isStreaming?: boolean;
+  /** Menghapus seluruh riwayat chat sesi aktif. */
+  onClearChat?: () => void;
+
   /** Akun yang sedang masuk, dipakai untuk label tooltip tombol Keluar. */
   user: AppUser | null;
 
@@ -67,10 +75,27 @@ export function TopBar({
   modelName,
   connectedRepo,
   changeCount,
+  hasChatHistory = false,
+  isStreaming = false,
+  onClearChat,
   user,
   onOpenSettings,
   onLogout,
 }: TopBarProps): ReactElement {
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = window.setTimeout(() => setConfirmClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClear]);
+
+  useEffect(() => {
+    if (!hasChatHistory || isStreaming) {
+      setConfirmClear(false);
+    }
+  }, [hasChatHistory, isStreaming]);
+
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-950">
       {/* Zone 1: Toggle sidebar + Brand mark */}
@@ -149,8 +174,46 @@ export function TopBar({
         )}
       </div>
 
-      {/* Zone 3: Drawer Kode + Tema + Pengaturan */}
+      {/* Zone 3: Hapus Riwayat + Drawer Kode + Tema + Pengaturan */}
       <div className="flex shrink-0 items-center gap-2">
+        {hasChatHistory && onClearChat && (
+          confirmClear ? (
+            <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-300 bg-rose-50 px-1.5 py-1 dark:border-rose-800 dark:bg-rose-950/70">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClearChat();
+                }}
+                className="rounded px-2 py-0.5 text-[11.5px] font-semibold text-white bg-rose-600 transition-colors hover:bg-rose-700 whitespace-nowrap"
+              >
+                Yakin hapus?
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                className="rounded px-1.5 py-0.5 text-[11.5px] font-medium text-rose-700 hover:bg-rose-100 dark:text-rose-200 dark:hover:bg-rose-900/60 whitespace-nowrap"
+              >
+                Batal
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={isStreaming}
+              onClick={() => setConfirmClear(true)}
+              title={
+                isStreaming
+                  ? 'Hentikan proses AI terlebih dahulu untuk menghapus riwayat'
+                  : 'Hapus seluruh riwayat chat sesi ini'
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[12px] font-medium text-slate-600 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:text-slate-300 dark:hover:border-rose-800 dark:hover:bg-rose-950/70 dark:hover:text-rose-300 whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Hapus Riwayat</span>
+            </button>
+          )
+        )}
         <button
           type="button"
           onClick={onToggleEditor}

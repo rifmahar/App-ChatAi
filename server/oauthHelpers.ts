@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Request } from 'express';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -6,6 +8,9 @@ const MAX_PENDING_STATES = 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_SESSIONS = 5000;
 const MAX_ACCOUNTS_PER_SESSION = 15;
+const PERSIST_DATA_DIR = path.resolve(process.cwd(), '.data');
+const PERSIST_FILE_PATH = path.resolve(PERSIST_DATA_DIR, 'github-sessions.enc.json');
+const ENVELOPE_VERSION = 1;
 
 interface PendingStateEntry {
   nonceHash: string;
@@ -46,11 +51,197 @@ const globalStore = globalThis as typeof globalThis & {
   __oauthPendingStates?: Map<string, PendingStateEntry>;
   __oauthSessions?: Map<string, SessionEntry>;
   __oauthAppSessionLinks?: Map<string, string>;
+  __oauthSessionsLoadedFromDisk?: boolean;
 };
 
 const pendingStates = (globalStore.__oauthPendingStates ??= new Map());
 const sessions = (globalStore.__oauthSessions ??= new Map());
 const appSessionLinks = (globalStore.__oauthAppSessionLinks ??= new Map());
+
+interface PersistedGithubStorePayload {
+  version: typeof ENVELOPE_VERSION;
+  sessions: Array<[string, SessionEntry]>;
+  appSessionLinks: Array<[string, string]>;
+}
+
+interface EncryptedEnvelope {
+  v: typeof ENVELOPE_VERSION;
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+function deriveGithubStoreKey(): Buffer | null {
+  const candidateEnvKeys = [
+    'SHEETS_ENCRYPTION_KEY',
+    'APP_SESSION_SECRET',
+    'APP_ADMIN_PASSWORD',
+    'GITHUB_CLIENT_SECRET',
+    'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY',
+    'GEMINI_API_KEY',
+    'OPENROUTER_API_KEY',
+  ];
+  const seedParts: string[] = [];
+  for (const key of candidateEnvKeys) {
+    const val = (process.env[key] || '').trim();
+    if (val) seedParts.push(`${key}=${val}`);
+  }
+  if (seedParts.length === 0) {
+    return null;
+  }
+  return crypto
+    .createHmac('sha256', 'kodesync-github-session-store-v1')
+    .update(seedParts.join('\n'), 'utf8')
+    .digest();
+}
+
+function isSafeStorePath(targetPath: string): boolean {
+  const resolved = path.resolve(targetPath);
+  return resolved.startsWith(`${PERSIST_DATA_DIR}${path.sep}`);
+}
+
+function isValidAccountSession(raw: unknown): raw is GitHubAccountSession {
+  if (!raw || typeof raw !== 'object') return false;
+  const a = raw as Record<string, unknown>;
+  return (
+    typeof a.login === 'string' &&
+    a.login.length > 0 &&
+    typeof a.accessToken === 'string' &&
+    a.accessToken.length > 0 &&
+    (a.authMode === 'oauth' || a.authMode === 'pat') &&
+    typeof a.addedAt === 'number'
+  );
+}
+
+function loadPersistedSessionsOnce(): void {
+  if (globalStore.__oauthSessionsLoadedFromDisk) return;
+  globalStore.__oauthSessionsLoadedFromDisk = true;
+
+  const key = deriveGithubStoreKey();
+  if (!key || !isSafeStorePath(PERSIST_FILE_PATH) || !fs.existsSync(PERSIST_FILE_PATH)) {
+    return;
+  }
+
+  try {
+    const raw = fs.readFileSync(PERSIST_FILE_PATH, 'utf8');
+    const envelope = JSON.parse(raw) as Partial<EncryptedEnvelope>;
+    if (
+      envelope.v !== ENVELOPE_VERSION ||
+      typeof envelope.iv !== 'string' ||
+      typeof envelope.tag !== 'string' ||
+      typeof envelope.data !== 'string'
+    ) {
+      return;
+    }
+
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(envelope.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(envelope.data, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+
+    const payload = JSON.parse(decrypted) as Partial<PersistedGithubStorePayload>;
+    if (payload.version !== ENVELOPE_VERSION || !Array.isArray(payload.sessions)) {
+      return;
+    }
+
+    const now = Date.now();
+    for (const pair of payload.sessions) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const [sid, entry] = pair;
+      if (typeof sid !== 'string' || !sid || !entry || typeof entry !== 'object') continue;
+      if (typeof entry.expiresAt !== 'number' || entry.expiresAt <= now) continue;
+      if (!entry.accounts || typeof entry.accounts !== 'object') continue;
+
+      const validAccounts: Record<string, GitHubAccountSession> = {};
+      for (const [acctKey, acctVal] of Object.entries(entry.accounts)) {
+        if (isValidAccountSession(acctVal)) {
+          validAccounts[acctKey] = acctVal;
+        }
+      }
+      if (Object.keys(validAccounts).length === 0) continue;
+
+      sessions.set(sid, {
+        accounts: validAccounts,
+        activeAccountLogin:
+          typeof entry.activeAccountLogin === 'string' ? entry.activeAccountLogin : null,
+        expiresAt: entry.expiresAt,
+      });
+    }
+
+    if (Array.isArray(payload.appSessionLinks)) {
+      for (const pair of payload.appSessionLinks) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [appHash, sid] = pair;
+        if (typeof appHash === 'string' && typeof sid === 'string' && sessions.has(sid)) {
+          appSessionLinks.set(appHash, sid);
+        }
+      }
+    }
+  } catch {
+    // Jika file rusak atau kunci berubah, abaikan dan mulai dari memori bersih
+  }
+}
+
+function persistSessionsToDisk(): void {
+  const key = deriveGithubStoreKey();
+  if (!key || !isSafeStorePath(PERSIST_FILE_PATH)) return;
+
+  try {
+    const now = Date.now();
+    const validSessionPairs: Array<[string, SessionEntry]> = [];
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.expiresAt > now) {
+        validSessionPairs.push([sid, entry]);
+      }
+    }
+    const validLinkPairs: Array<[string, string]> = [];
+    for (const [hash, sid] of appSessionLinks.entries()) {
+      if (sessions.has(sid)) {
+        validLinkPairs.push([hash, sid]);
+      }
+    }
+
+    const payload: PersistedGithubStorePayload = {
+      version: ENVELOPE_VERSION,
+      sessions: validSessionPairs,
+      appSessionLinks: validLinkPairs,
+    };
+
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([
+      cipher.update(JSON.stringify(payload), 'utf8'),
+      cipher.final(),
+    ]);
+    const authTag = cipher.getAuthTag();
+
+    const envelope: EncryptedEnvelope = {
+      v: ENVELOPE_VERSION,
+      iv: iv.toString('base64'),
+      tag: authTag.toString('base64'),
+      data: ciphertext.toString('base64'),
+    };
+
+    fs.mkdirSync(PERSIST_DATA_DIR, { recursive: true, mode: 0o700 });
+    const tmpPath = path.resolve(
+      PERSIST_DATA_DIR,
+      `github-sessions.${process.pid}.${Date.now()}.tmp`
+    );
+    if (!isSafeStorePath(tmpPath)) return;
+    fs.writeFileSync(tmpPath, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, PERSIST_FILE_PATH);
+  } catch {
+    // Tetap berjalan di memori bila filesystem bersifat read-only
+  }
+}
+
+loadPersistedSessionsOnce();
 
 export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
@@ -188,6 +379,7 @@ export function getSessionEntry(sessionId: string | undefined): SessionEntry | n
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
     sessions.delete(sessionId);
+    persistSessionsToDisk();
     return null;
   }
   return entry;
@@ -238,6 +430,7 @@ export function upsertSessionAccount(
     expiresAt: now + SESSION_TTL_MS,
   };
   sessions.set(sessionId, entry);
+  persistSessionsToDisk();
   return entry;
 }
 
@@ -267,6 +460,7 @@ export function switchSessionAccount(
   if (!target) return null;
   entry.activeAccountLogin = target.login;
   entry.expiresAt = Date.now() + SESSION_TTL_MS;
+  persistSessionsToDisk();
   return target;
 }
 
@@ -282,6 +476,7 @@ export function removeSessionAccount(
   const remainingAccounts = Object.values(entry.accounts).sort((a, b) => a.addedAt - b.addedAt);
   if (remainingAccounts.length === 0) {
     if (sessionId) sessions.delete(sessionId);
+    persistSessionsToDisk();
     return { remaining: [], activeLogin: null };
   }
 
@@ -289,6 +484,7 @@ export function removeSessionAccount(
     entry.activeAccountLogin = remainingAccounts[0].login;
   }
 
+  persistSessionsToDisk();
   return {
     remaining: listPublicSessionAccounts(sessionId),
     activeLogin: entry.activeAccountLogin,
@@ -328,6 +524,7 @@ export function linkGithubSessionToAppSession(
     appSessionLinks.delete(oldestKey);
   }
   appSessionLinks.set(hash, githubSessionId);
+  persistSessionsToDisk();
 }
 
 export function getLinkedGithubSessionId(
@@ -342,6 +539,7 @@ export function getLinkedGithubSessionId(
   if (!sid) return undefined;
   if (!getSessionEntry(sid)) {
     appSessionLinks.delete(hash);
+    persistSessionsToDisk();
     return undefined;
   }
   return sid;
@@ -351,7 +549,9 @@ export function unlinkGithubSessionFromAppSession(
   appSessionToken: string | undefined
 ): void {
   const hash = hashAppSessionToken(appSessionToken);
-  if (hash) appSessionLinks.delete(hash);
+  if (hash && appSessionLinks.delete(hash)) {
+    persistSessionsToDisk();
+  }
 }
 
 export function resolveSessionIdFromRequest(req: Request): string | undefined {
@@ -380,6 +580,7 @@ export function deleteSessionToken(sessionId: string | undefined): void {
       appSessionLinks.delete(hash);
     }
   }
+  persistSessionsToDisk();
 }
 
 export function renderOAuthCallbackHtml(

@@ -9,7 +9,7 @@
  * - Helper: buildBuildContextSummary (sisipan ke chat) & FEATURE_SUGGESTIONS
  *   (chip deteksi saran di kotak chat utama).
  */
-import type { ReactElement } from 'react';
+import { createElement, type ReactElement } from 'react';
 import { Globe, Smartphone } from 'lucide-react';
 
 /** Kategori preset yang dianggap "Build". */
@@ -34,13 +34,13 @@ export const BUILD_TYPES: BuildTypeMeta[] = [
     id: 'apk',
     label: 'Build APK',
     description: 'Aplikasi Android — tulis ide Anda, pilih stack & gaya desain, lalu build.',
-    icon: <Smartphone className="h-5 w-5" />,
+    icon: createElement(Smartphone, { className: 'h-5 w-5' }),
   },
   {
     id: 'web',
     label: 'Build Web',
     description: 'Aplikasi web — tulis ide Anda, pilih stack & gaya desain, lalu build.',
-    icon: <Globe className="h-5 w-5" />,
+    icon: createElement(Globe, { className: 'h-5 w-5' }),
   },
 ];
 
@@ -148,7 +148,7 @@ export const DESIGN_SKILLS: DesignSkill[] = [
     tagline: 'Grid rapi, profesional',
     promptFragment:
       'gaya corporate/swiss: grid ketat, banyak whitespace, tipografi sans-serif tegas dengan ukuran kontras, aksen warna tunggal (merah/biru), garis pemisah tipis, kesan profesional dan terpercaya',
-    previewClass: 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 border-l-4 border-l-red-600 rounded-none',
+    previewClass: 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 border-l-4 border-l-rose-600 rounded-none',
   },
   {
     id: 'playful',
@@ -156,7 +156,7 @@ export const DESIGN_SKILLS: DesignSkill[] = [
     tagline: 'Ceria, membulat, gradien',
     promptFragment:
       'gaya playful: sudut sangat membulat, gradien pastel ceria, ilustrasi/emoji ramah, mikro-interaksi hover yang hidup, tipografi bulat, kesan fun dan mudah didekati',
-    previewClass: 'bg-gradient-to-br from-sky-200 to-violet-200 dark:from-sky-900 dark:to-violet-900 border-2 border-white dark:border-slate-600 rounded-2xl',
+    previewClass: 'bg-gradient-to-br from-blue-200 to-indigo-200 dark:from-blue-900 dark:to-indigo-900 border-2 border-white dark:border-slate-600 rounded-2xl',
   },
   {
     id: 'dark-luxury',

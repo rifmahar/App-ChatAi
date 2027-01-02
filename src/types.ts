@@ -37,6 +37,18 @@ export interface ProposedFileEdit {
   failedPatchCount?: number;
   failedBlocks?: FailedPatchBlockInfo[];
   applyError?: string;
+  /** True bila user menolak usulan setelah membaca rangkuman/dampak (tidak akan diproses). */
+  rejected?: boolean;
+}
+
+export interface ChatImageAttachment {
+  id: string;
+  name: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
 }
 
 export interface ChatMessage {
@@ -49,6 +61,7 @@ export interface ChatMessage {
   createdAt: number;
   model?: string;
   attachedFiles?: string[];
+  attachedImages?: ChatImageAttachment[];
   proposedEdits?: ProposedFileEdit[];
   rawPayloadPreview?: string;
   usage?: {
@@ -141,6 +154,97 @@ export interface OpenRouterConfig {
   autoIncludeWorkspaceContext: boolean;
   sandboxIndexMode: boolean; // kirim indeks pohon file ringan + dukung baca file otomatis (<read_file>)
   serverTimeoutSec?: number; // batas waktu respons server dalam detik (180..600)
+}
+
+export type AssistantProviderSource = '__active__' | '__custom__' | string;
+
+export interface AssistantAiConfig {
+  /** '__active__' ikut provider chat utama, '__custom__' pakai endpoint bebas, atau ID profil AIProviderConfig. */
+  providerSource: AssistantProviderSource;
+  customEndpoint: string;
+  /** Hanya disimpan di memori React; tidak pernah ditulis ke localStorage. */
+  apiKey: string;
+  secretEnvName?: string;
+  /** Model hemat/cepat pilihan user (kosong = ikut model provider sumber). */
+  model: string;
+  /** False secara default untuk analisis ulang error; token hemat. */
+  autoAnalyzeOnFailure: boolean;
+  /** True secara default: review AI berjalan otomatis begitu AI utama selesai mengusulkan file baru. */
+  autoReviewOnNewEdits: boolean;
+}
+
+export type AssistantAlignmentStatus = 'on_track' | 'partial_drift' | 'hallucinating';
+export type AssistantItemVerdict = 'approve' | 'review' | 'reject';
+
+export interface AssistantAiItemAdvice {
+  order: number;
+  tip: string;
+  risk: 'low' | 'medium' | 'high';
+  verdict: AssistantItemVerdict;
+}
+
+export interface AssistantAiAdvice {
+  /** Rangkuman singkat (sama dengan workSummary untuk kompatibilitas). */
+  summary: string;
+  workSummary: string;
+  impactSummary: string;
+  planProgressPct: number;
+  planProgressNote: string;
+  alignmentStatus: AssistantAlignmentStatus;
+  hallucinationWarning: string;
+  recommendedOrder: number[];
+  nextFocusOrder: number | null;
+  nextReason: string;
+  nextAction: 'apply' | 'fix_ai' | 'fix_all' | 'apply_all';
+  items: AssistantAiItemAdvice[];
+  model: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  analyzedAt: number;
+}
+
+export interface AssistantArchiveAudit {
+  summary: string;
+  impactSummary: string;
+  planProgressPct: number;
+  planProgressNote: string;
+  alignmentStatus: AssistantAlignmentStatus;
+  hallucinationWarning: string;
+  followUpSuggestions: string[];
+  model: string;
+  totalTokens?: number;
+  analyzedAt: number;
+}
+
+export type AssistantResponseKind =
+  | 'proposed_edits'
+  | 'confirmation'
+  | 'plan'
+  | 'explanation'
+  | 'error';
+
+export type AssistantResponseVerdict = 'proceed' | 'caution' | 'clarify' | 'halt';
+
+export interface AssistantResponseReview {
+  sourceMessageId: string;
+  mode: 'ai' | 'local';
+  kind: AssistantResponseKind;
+  summary: string;
+  confirmationPrompt: string;
+  verdict: AssistantResponseVerdict;
+  recommendation: string;
+  alignmentStatus: AssistantAlignmentStatus;
+  hallucinationWarning: string;
+  planProgressPct: number;
+  planProgressNote: string;
+  suggestedReply: string;
+  keyPoints: string[];
+  originalChars: number;
+  digestChars: number;
+  model: string;
+  totalTokens?: number;
+  analyzedAt: number;
 }
 
 export interface GitHubUser {
